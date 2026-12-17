@@ -1,0 +1,11 @@
+# Compiled binary
+/vmpire
+
+# Frontend dependencies and build output
+web/node_modules/
+web/dist/
+
+# OS / editor files
+.DS_Store
+*.swp
+*~
