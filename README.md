@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f1117'/%3E%3Cpath d='M16 18l16 28 16-28' fill='none' stroke='%233b82f6' stroke-width='7' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M25 22l3 8 4-8 4 8 3-8' fill='none' stroke='%23ef4444' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" alt="vmpire logo" width="96" height="96" />
+</p>
+
 # vmpire
 
 vmpire is a lightweight virtual machine manager with a Go API server and an embedded Svelte web UI. It runs as a single binary and provides a simple dashboard for viewing and controlling virtual machines in a Kubernetes cluster.
