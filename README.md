@@ -1,8 +1,8 @@
-<p align="center">
-  <img src="web/public/icon.svg" alt="vmpire logo" width="96" height="96">
-</p>
-
 # vmpire
+
+<p align="left">
+  <img src="web/public/icon.svg" alt="vmpire logo" width="64" height="64">
+</p>
 
 vmpire is a lightweight virtual machine manager with a Go API server and an embedded Svelte web UI. It runs as a single binary and provides a simple dashboard for viewing and controlling virtual machines in a Kubernetes cluster.
 
