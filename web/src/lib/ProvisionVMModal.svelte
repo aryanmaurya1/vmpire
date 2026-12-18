@@ -1,0 +1,481 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import {
+    provisionVM,
+    UnauthorizedError,
+    type VM,
+    type VMTemplate,
+  } from './api';
+
+  interface Props {
+    template: VMTemplate;
+    defaultNamespace: string;
+    onClose: () => void;
+    onProvisioned: (vm: VM) => void;
+    onUnauthorized: () => void;
+  }
+
+  let { template, defaultNamespace, onClose, onProvisioned, onUnauthorized }: Props = $props();
+
+  function generateDefaultName(templateId: string): string {
+    const rand = Math.floor(Math.random() * 0xffff)
+      .toString(16)
+      .padStart(4, '0');
+    return `${templateId}-${rand}`;
+  }
+
+  let name = $state('');
+  let namespace = $state('default');
+  let cpu = $state('');
+  let memory = $state('');
+  let disk = $state('');
+  let networkType = $state<'masquerade' | 'bridge' | 'multus'>('masquerade');
+  let networkName = $state('');
+  let provisioning = $state(false);
+  let error = $state('');
+
+  onMount(() => {
+    name = generateDefaultName(template.id);
+    namespace = defaultNamespace || 'default';
+    cpu = String(template.cpu);
+    memory = template.memory;
+    disk = template.disk;
+  });
+
+  let effectiveNamespace = $derived(namespace.trim() || 'default');
+  let effectiveName = $derived(name.trim() || '<vm-name>');
+  let networkSummary = $derived(
+    networkType === 'multus'
+      ? `Multus (${networkName.trim() || 'unspecified'})`
+      : networkType === 'bridge'
+        ? 'Pod Network (Bridge)'
+        : 'Pod Network (Masquerade)'
+  );
+
+  async function handleSubmit(event: SubmitEvent) {
+    event.preventDefault();
+    error = '';
+
+    const parsedCPU = Number(cpu.trim());
+    if (!Number.isInteger(parsedCPU) || parsedCPU < 1 || parsedCPU > 256) {
+      error = 'vCPUs must be a whole number between 1 and 256.';
+      return;
+    }
+    if (!memory.trim()) {
+      error = 'Memory is required (e.g. 1Gi, 4Gi).';
+      return;
+    }
+    if (!disk.trim()) {
+      error = 'Disk size is required (e.g. 10Gi, 20Gi).';
+      return;
+    }
+    if (networkType === 'multus' && !networkName.trim()) {
+      error = 'Multus network name is required.';
+      return;
+    }
+
+    provisioning = true;
+    try {
+      const created = await provisionVM({
+        templateId: template.id,
+        name: name.trim(),
+        namespace: namespace.trim() || 'default',
+        cpu: parsedCPU,
+        memory: memory.trim(),
+        disk: disk.trim(),
+        networkType,
+        networkName: networkType === 'multus' ? networkName.trim() : undefined,
+      });
+      onProvisioned(created);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        onUnauthorized();
+        return;
+      }
+      error = err instanceof Error ? err.message : String(err);
+    } finally {
+      provisioning = false;
+    }
+  }
+</script>
+
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && !provisioning) {
+      onClose();
+    }
+  }}
+/>
+
+<div
+  class="modal-backdrop"
+  role="presentation"
+  onclick={(e) => {
+    if (e.target === e.currentTarget && !provisioning) onClose();
+  }}
+>
+  <div class="modal provision-modal" role="dialog" aria-modal="true" aria-labelledby="provision-vm-title">
+    <div class="prov-header">
+      <div>
+        <h2 id="provision-vm-title">Provision {template.name}</h2>
+        <div class="prov-sub">{template.description}</div>
+      </div>
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={provisioning}
+        onclick={onClose}
+        aria-label="Close provision dialog"
+        title="Close"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+
+    <form class="prov-form" onsubmit={handleSubmit}>
+      {#if error}
+        <div class="prov-error">{error}</div>
+      {/if}
+
+      <div class="image-box">
+        <span class="image-label">QCOW2 Image</span>
+        <span class="image-url mono">{template.imageUrl}</span>
+      </div>
+
+      <div class="field-grid">
+        <label>
+          <span>VM Name</span>
+          <input
+            bind:value={name}
+            type="text"
+            class="mono"
+            required
+            disabled={provisioning}
+          />
+        </label>
+
+        <label>
+          <span>Namespace</span>
+          <input
+            bind:value={namespace}
+            type="text"
+            class="mono"
+            required
+            disabled={provisioning}
+          />
+        </label>
+
+        <label>
+          <span>vCPUs</span>
+          <input
+            bind:value={cpu}
+            type="number"
+            min="1"
+            max="256"
+            required
+            disabled={provisioning}
+          />
+        </label>
+
+        <label>
+          <span>Memory</span>
+          <input
+            bind:value={memory}
+            type="text"
+            placeholder="e.g. 2Gi, 512Mi"
+            required
+            disabled={provisioning}
+          />
+        </label>
+
+        <label>
+          <span>Disk Size</span>
+          <input
+            bind:value={disk}
+            type="text"
+            placeholder="e.g. 10Gi, 20Gi"
+            required
+            disabled={provisioning}
+          />
+        </label>
+
+        <label>
+          <span>Networking</span>
+          <select bind:value={networkType} disabled={provisioning}>
+            <option value="masquerade">Pod Network (Masquerade)</option>
+            <option value="bridge">Pod Network (Bridge)</option>
+            <option value="multus">Multus Network</option>
+          </select>
+        </label>
+      </div>
+
+      {#if networkType === 'multus'}
+        <label class="full-field">
+          <span>Multus Network Name</span>
+          <input
+            bind:value={networkName}
+            type="text"
+            class="mono"
+            placeholder="e.g. default/br0"
+            required
+            disabled={provisioning}
+          />
+        </label>
+      {/if}
+
+      <div class="cr-summary">
+        <div class="cr-header">
+          <span class="cr-title">Resources to be created</span>
+          <span class="cr-count">4 objects</span>
+        </div>
+        <div class="cr-grid">
+          <div class="cr-item">
+            <div class="cr-item-top">
+              <span class="cr-kind">VirtualMachine</span>
+              <span class="cr-name mono">{effectiveNamespace}/{effectiveName}</span>
+            </div>
+            <div class="cr-chips">
+              <span class="cr-chip mono">{cpu || template.cpu} vCPU</span>
+              <span class="cr-chip mono">{memory || template.memory} RAM</span>
+              <span class="cr-chip">{networkSummary}</span>
+            </div>
+          </div>
+
+          <div class="cr-item">
+            <div class="cr-item-top">
+              <span class="cr-kind">DataVolume</span>
+              <span class="cr-name mono">{effectiveNamespace}/{effectiveName}-rootdisk</span>
+            </div>
+            <div class="cr-chips">
+              <span class="cr-chip mono">{disk || template.disk}</span>
+              <span class="cr-chip">QCOW2 HTTP Import</span>
+            </div>
+          </div>
+
+          <div class="cr-item">
+            <div class="cr-item-top">
+              <span class="cr-kind">PersistentVolumeClaim</span>
+              <span class="cr-name mono">{effectiveNamespace}/{effectiveName}-rootdisk</span>
+            </div>
+            <div class="cr-chips">
+              <span class="cr-chip mono">{disk || template.disk}</span>
+              <span class="cr-chip mono">ReadWriteOnce</span>
+            </div>
+          </div>
+
+          <div class="cr-item">
+            <div class="cr-item-top">
+              <span class="cr-kind">VirtualMachineInstance</span>
+              <span class="cr-name mono">{effectiveNamespace}/{effectiveName}</span>
+            </div>
+            <div class="cr-chips">
+              <span class="cr-chip">RunStrategy: Always</span>
+              <span class="cr-chip">Auto-started</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="prov-note">
+        Default cloud-init credentials: <span class="mono">root / vmpire</span>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" onclick={onClose} disabled={provisioning}>Cancel</button>
+        <button type="submit" class="btn-primary" disabled={provisioning}>
+          {provisioning ? 'Provisioning...' : 'Provision VM'}
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<style>
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 60;
+  }
+  .provision-modal {
+    width: 100%;
+    max-width: 520px;
+    max-height: 90vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .prov-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .prov-header h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .prov-sub {
+    color: var(--muted);
+    font-size: 12px;
+    margin-top: 2px;
+  }
+  .prov-form {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .prov-error {
+    color: var(--red);
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(239, 68, 68, 0.3);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+  .image-box {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .image-label {
+    font-size: 11px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+  }
+  .image-url {
+    word-break: break-all;
+    color: var(--text);
+  }
+  .field-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px;
+  }
+  .field-grid label,
+  .full-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .prov-note {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .cr-summary {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .cr-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .cr-title {
+    font-size: 11px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    font-weight: 600;
+  }
+  .cr-count {
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .cr-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .cr-item {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--blue);
+    border-radius: 6px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .cr-item-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .cr-kind {
+    color: var(--blue);
+    font-weight: 600;
+    font-size: 12px;
+  }
+  .cr-name {
+    color: var(--text);
+    word-break: break-all;
+  }
+  .cr-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .cr-chip {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .icon-btn {
+    padding: 5px;
+    line-height: 1;
+  }
+  .icon-btn svg {
+    width: 14px;
+    height: 14px;
+    display: block;
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
+  }
+  .btn-primary {
+    background: var(--blue);
+    border-color: var(--blue);
+    color: #fff;
+    font-weight: 500;
+  }
+  .btn-primary:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+</style>

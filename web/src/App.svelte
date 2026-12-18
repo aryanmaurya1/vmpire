@@ -2,6 +2,8 @@
   import { onMount } from 'svelte';
   import {
     checkSession,
+    deleteVM,
+    fetchTemplates,
     fetchVMDetail,
     fetchVMs,
     login,
@@ -11,8 +13,11 @@
     type VM,
     type VMAction,
     type VMDetail,
+    type VMTemplate,
   } from './lib/api';
   import { applyTheme, getInitialTheme, type Theme } from './lib/theme';
+  import EditVMModal from './lib/EditVMModal.svelte';
+  import ProvisionVMModal from './lib/ProvisionVMModal.svelte';
   import VMDetailPage from './lib/VMDetailPage.svelte';
 
   let checkingAuth = $state(true);
@@ -28,8 +33,13 @@
   let loading = $state(true);
   let error = $state('');
   let updatedAt = $state('');
-  let pendingActions = $state<Record<string, VMAction>>({});
-  let confirmTarget = $state<{ vm: VM; action: VMAction } | null>(null);
+  type ConfirmAction = VMAction | 'delete';
+  let pendingActions = $state<Record<string, ConfirmAction>>({});
+  let confirmTarget = $state<{ vm: VM; action: ConfirmAction } | null>(null);
+  let editTarget = $state<VM | null>(null);
+  let templates = $state<VMTemplate[]>([]);
+  let provisionTemplate = $state<VMTemplate | null>(null);
+  let provisionNotice = $state('');
   let copiedKey = $state('');
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let theme = $state<Theme>(getInitialTheme());
@@ -187,14 +197,38 @@
     }
   }
 
-  function triggerAction(vm: VM, action: VMAction) {
+  function triggerAction(vm: VM, action: ConfirmAction) {
     confirmTarget = { vm, action };
   }
 
-  function actionLabel(action: VMAction): string {
+  function openEdit(vm: VM) {
+    editTarget = vm;
+  }
+
+  async function handleVMSaved(updated: VMDetail) {
+    editTarget = null;
+    if (selectedVMRef?.namespace === updated.namespace && selectedVMRef?.name === updated.name) {
+      vmDetail = updated;
+    }
+    await loadVMs();
+  }
+
+  function actionLabel(action: ConfirmAction): string {
     if (action === 'stop') return 'Shutdown';
     if (action === 'restart') return 'Restart';
+    if (action === 'delete') return 'Delete';
     return 'Start';
+  }
+
+  function openProvisionModal(tpl: VMTemplate) {
+    provisionNotice = '';
+    provisionTemplate = tpl;
+  }
+
+  async function handleProvisioned(created: VM) {
+    provisionTemplate = null;
+    provisionNotice = `Provisioned ${created.namespace}/${created.name} (QCOW2 image importing...)`;
+    await loadVMs();
   }
 
   async function confirmAction() {
@@ -206,7 +240,14 @@
     pendingActions = { ...pendingActions, [key]: action };
     error = '';
     try {
-      await runVMAction(vm.namespace, vm.name, action);
+      if (action === 'delete') {
+        await deleteVM(vm.namespace, vm.name);
+        if (selectedVMRef?.namespace === vm.namespace && selectedVMRef?.name === vm.name) {
+          closeVM();
+        }
+      } else {
+        await runVMAction(vm.namespace, vm.name, action);
+      }
       await loadVMs();
     } catch (err) {
       if (err instanceof UnauthorizedError) {
@@ -269,7 +310,7 @@
       authenticatedUser = session.username;
       loginPassword = '';
       loading = true;
-      await loadVMs();
+      await Promise.all([loadVMs(), loadTemplates()]);
       startPolling();
     } catch (err) {
       loginError = err instanceof Error ? err.message : String(err);
@@ -278,19 +319,38 @@
     }
   }
 
+  async function loadTemplates() {
+    try {
+      templates = await fetchTemplates();
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        authenticatedUser = null;
+        allVMs = [];
+        templates = [];
+        stopPolling();
+      }
+    }
+  }
+
   async function handleLogout() {
     stopPolling();
     await logout();
     authenticatedUser = null;
     allVMs = [];
+    templates = [];
     selectedVMRef = null;
     vmDetail = null;
+    editTarget = null;
+    provisionTemplate = null;
     loginPassword = '';
   }
 
   onMount(() => {
     applyTheme(theme);
     const syncFromHash = () => {
+      editTarget = null;
+      provisionTemplate = null;
+      confirmTarget = null;
       const parsed = parseVMHash();
       if (parsed) {
         selectedVMRef = parsed;
@@ -311,7 +371,7 @@
         const session = await checkSession();
         if (session?.authenticated) {
           authenticatedUser = session.username;
-          await loadVMs();
+          await Promise.all([loadVMs(), loadTemplates()]);
           syncFromHash();
           startPolling();
         }
@@ -366,7 +426,23 @@
   {/if}
 {/snippet}
 
-{#snippet actionButtons(vm: VM, busy?: VMAction)}
+{#snippet actionButtons(vm: VM, busy?: ConfirmAction)}
+  <button
+    type="button"
+    class="icon-btn"
+    disabled={Boolean(busy)}
+    onclick={(e) => {
+      e.stopPropagation();
+      openEdit(vm);
+    }}
+    aria-label="Edit VM"
+    title="Edit"
+  >
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+    </svg>
+  </button>
   {#if vm.status.toLowerCase() === 'stopped'}
     <button
       type="button"
@@ -418,6 +494,24 @@
       </svg>
     </button>
   {/if}
+  <button
+    type="button"
+    class="icon-btn danger"
+    disabled={Boolean(busy)}
+    onclick={(e) => {
+      e.stopPropagation();
+      triggerAction(vm, 'delete');
+    }}
+    aria-label={busy === 'delete' ? 'Deleting VM' : 'Delete VM'}
+    title={busy === 'delete' ? 'Deleting...' : 'Delete'}
+  >
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="3 6 5 6 21 6" />
+      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+      <path d="M10 11v6M14 11v6" />
+      <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+    </svg>
+  </button>
 {/snippet}
 
 <header>
@@ -497,7 +591,6 @@
       {/if}
     </button>
     {#if authenticatedUser}
-      <span class="user-badge mono">{authenticatedUser}</span>
       <button type="button" onclick={handleLogout}>Logout</button>
     {/if}
   </div>
@@ -547,7 +640,6 @@
       busy={pendingActions[vmKey(selectedVM)]}
       {copiedKey}
       onBack={closeVM}
-      onRefresh={() => loadVMDetail(selectedVM.namespace, selectedVM.name)}
       onCopyIP={copyIP}
       {statusClass}
       {actionButtons}
@@ -658,6 +750,87 @@
         {/each}
       </div>
     {/if}
+
+    {#if templates.length > 0}
+      <section class="templates-section" aria-label="Quick provision VM templates">
+        <div class="templates-head">
+          <div>
+            <h2>Quick Provision Templates</h2>
+            <p class="templates-sub">
+              One-click QCOW2 cloud images in namespace <span class="mono">{selectedNamespace || 'default'}</span> (default login: <span class="mono">root / vmpire</span>)
+            </p>
+          </div>
+          {#if provisionNotice}
+            <div class="provision-notice">{provisionNotice}</div>
+          {/if}
+        </div>
+        <div class="template-grid">
+          {#each templates as tpl (tpl.id)}
+            <div class="template-card">
+              <div class="template-top">
+                <div class="template-title-wrap">
+                  <div class="distro-logo" aria-hidden="true">
+                    {#if tpl.os.toLowerCase().includes('debian')}
+                      <svg viewBox="0 0 24 24" fill="none">
+                        <circle cx="12" cy="12" r="10" fill="#a80030" fill-opacity="0.14" />
+                        <path
+                          d="M12.7 14.2c-.8.4-1.8-.2-1.8-1.1 0-1.2 1.2-2 2.4-1.7 1.7.4 2.4 2.4 1.6 4-1.1 2.2-4.1 2.7-6.1 1.3-2.6-1.8-2.9-5.6-.7-8 2.6-2.9 7.5-2.6 9.7.6 1.5 2.2 1.4 5.2-.1 7.3"
+                          stroke="#d70a53"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                        />
+                      </svg>
+                    {:else if tpl.os.toLowerCase().includes('ubuntu')}
+                      <svg viewBox="0 0 24 24" fill="none">
+                        <circle cx="12" cy="12" r="10" fill="#e95420" />
+                        <circle cx="12" cy="12" r="4.3" stroke="#fff" stroke-width="2" />
+                        <circle cx="12" cy="5.7" r="1.5" fill="#fff" />
+                        <circle cx="6.6" cy="15.1" r="1.5" fill="#fff" />
+                        <circle cx="17.4" cy="15.1" r="1.5" fill="#fff" />
+                      </svg>
+                    {:else if tpl.os.toLowerCase().includes('alma')}
+                      <svg viewBox="0 0 24 24" fill="none">
+                        <circle cx="12" cy="12" r="10" fill="#0f4266" fill-opacity="0.2" />
+                        <path d="M12 4.5l2.1 4.4-2.1 2.1-2.1-2.1L12 4.5z" fill="#ee3d4a" />
+                        <path d="M19.1 9.7l-3.6 3.3-2.8-.9.9-2.8 5.5.4z" fill="#ffcb05" />
+                        <path d="M16.4 18.1l-4.2-2.4-.2-2.9 2.6-1.4 1.8 6.7z" fill="#00a3e0" />
+                        <path d="M7.6 18.1l1.8-6.7 2.6 1.4-.2 2.9-4.2 2.4z" fill="#86be43" />
+                        <path d="M4.9 9.7l5.5-.4.9 2.8-2.8.9-3.6-3.3z" fill="#38bdf8" />
+                      </svg>
+                    {:else if tpl.os.toLowerCase().includes('rocky')}
+                      <svg viewBox="0 0 24 24" fill="none">
+                        <circle cx="12" cy="12" r="10" fill="#10b981" />
+                        <path d="M7 16l4.2-6 3 3.8 2.8-3.3L19 16H7z" fill="#fff" />
+                      </svg>
+                    {:else}
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <rect x="4" y="4" width="16" height="16" rx="3" />
+                      </svg>
+                    {/if}
+                  </div>
+                  <div>
+                    <div class="template-name">{tpl.name}</div>
+                    <div class="template-desc">{tpl.description}</div>
+                  </div>
+                </div>
+                <span class={`size-badge ${tpl.size}`}>{tpl.size}</span>
+              </div>
+              <div class="template-meta mono">
+                <span>{tpl.cpu} vCPU / {tpl.memory} / {tpl.disk}</span>
+                <span class="qcow-tag">QCOW2</span>
+              </div>
+              <button
+                type="button"
+                class="btn-primary provision-btn"
+                onclick={() => openProvisionModal(tpl)}
+              >
+                Provision
+              </button>
+            </div>
+          {/each}
+        </div>
+      </section>
+    {/if}
   {/if}
 </main>
 
@@ -668,6 +841,42 @@
     }
   }}
 />
+
+{#if provisionTemplate}
+  <ProvisionVMModal
+    template={provisionTemplate}
+    defaultNamespace={selectedNamespace || 'default'}
+    onClose={() => (provisionTemplate = null)}
+    onProvisioned={handleProvisioned}
+    onUnauthorized={() => {
+      authenticatedUser = null;
+      allVMs = [];
+      templates = [];
+      selectedVMRef = null;
+      vmDetail = null;
+      editTarget = null;
+      provisionTemplate = null;
+      stopPolling();
+    }}
+  />
+{/if}
+
+{#if editTarget}
+  <EditVMModal
+    vm={editTarget}
+    initialDetail={vmDetail}
+    onClose={() => (editTarget = null)}
+    onSaved={handleVMSaved}
+    onUnauthorized={() => {
+      authenticatedUser = null;
+      allVMs = [];
+      selectedVMRef = null;
+      vmDetail = null;
+      editTarget = null;
+      stopPolling();
+    }}
+  />
+{/if}
 
 {#if confirmTarget}
   {@const label = actionLabel(confirmTarget.action)}
@@ -688,7 +897,7 @@
         <button type="button" onclick={() => (confirmTarget = null)}>Cancel</button>
         <button
           type="button"
-          class={confirmTarget.action === 'stop' ? 'btn-danger' : 'btn-primary'}
+          class={confirmTarget.action === 'stop' || confirmTarget.action === 'delete' ? 'btn-danger' : 'btn-primary'}
           onclick={confirmAction}
         >
           {label}
@@ -730,10 +939,6 @@
     display: flex;
     gap: 10px;
     align-items: center;
-  }
-  .user-badge {
-    color: var(--muted);
-    padding: 0 4px;
   }
   #theme-toggle,
   #refresh-btn {
@@ -1057,5 +1262,125 @@
     border-color: var(--red);
     color: #fff;
     font-weight: 500;
+  }
+  .templates-section {
+    margin-top: 28px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .templates-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .templates-head h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .templates-sub {
+    margin: 4px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .provision-notice {
+    color: var(--green);
+    background: rgba(34, 197, 94, 0.12);
+    border: 1px solid rgba(34, 197, 94, 0.3);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+  .template-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 12px;
+  }
+  .template-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .template-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .template-title-wrap {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .distro-logo {
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+    border-radius: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px;
+  }
+  .distro-logo svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .template-name {
+    font-weight: 600;
+    font-size: 14px;
+  }
+  .template-desc {
+    color: var(--muted);
+    font-size: 12px;
+    margin-top: 2px;
+  }
+  .size-badge {
+    text-transform: uppercase;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(59, 130, 246, 0.14);
+    color: var(--blue);
+    flex-shrink: 0;
+  }
+  .size-badge.medium {
+    background: rgba(245, 158, 11, 0.14);
+    color: var(--amber);
+  }
+  .template-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: var(--muted);
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .qcow-tag {
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 11px;
+  }
+  .provision-btn {
+    width: 100%;
+    padding: 7px 12px;
+  }
+  .provision-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
   }
 </style>

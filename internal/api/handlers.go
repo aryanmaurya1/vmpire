@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -29,7 +30,11 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/auth/me", s.handleMe)
 	mux.HandleFunc("GET /api/vms", s.requireAuth(s.handleListVMs))
+	mux.HandleFunc("GET /api/templates", s.requireAuth(s.handleListTemplates))
+	mux.HandleFunc("POST /api/vms", s.requireAuth(s.handleProvisionVM))
 	mux.HandleFunc("GET /api/vms/{namespace}/{name}", s.requireAuth(s.handleGetVM))
+	mux.HandleFunc("PATCH /api/vms/{namespace}/{name}", s.requireAuth(s.handleUpdateVM))
+	mux.HandleFunc("DELETE /api/vms/{namespace}/{name}", s.requireAuth(s.handleDeleteVM))
 	mux.HandleFunc("GET /api/vms/{namespace}/{name}/vnc", s.requireAuth(s.handleVMVNC))
 	mux.HandleFunc("POST /api/vms/{namespace}/{name}/{action}", s.requireAuth(s.handleVMAction))
 }
@@ -57,6 +62,56 @@ func (s *Server) handleListVMs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleListTemplates(w http.ResponseWriter, r *http.Request) {
+	templates := kube.VMTemplates()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": templates,
+		"count": len(templates),
+	})
+}
+
+func (s *Server) handleProvisionVM(w http.ResponseWriter, r *http.Request) {
+	var req kube.ProvisionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	vm, err := s.kube.ProvisionFromTemplate(ctx, req)
+	if err != nil {
+		if errors.Is(err, kube.ErrInvalidVMUpdate) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, vm)
+}
+
+func (s *Server) handleDeleteVM(w http.ResponseWriter, r *http.Request) {
+	namespace := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if err := s.kube.DeleteVM(ctx, namespace, name); err != nil {
+		if apierrors.IsNotFound(err) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "virtual machine not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
 func (s *Server) handleGetVM(w http.ResponseWriter, r *http.Request) {
 	namespace := r.PathValue("namespace")
 	name := r.PathValue("name")
@@ -79,6 +134,37 @@ func (s *Server) handleGetVM(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, vm)
+}
+
+func (s *Server) handleUpdateVM(w http.ResponseWriter, r *http.Request) {
+	namespace := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	var req kube.VMUpdate
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	updated, err := s.kube.UpdateVM(ctx, namespace, name, req)
+	if err != nil {
+		switch {
+		case errors.Is(err, kube.ErrInvalidVMUpdate):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		case apierrors.IsNotFound(err):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "virtual machine not found"})
+		case apierrors.IsInvalid(err), apierrors.IsBadRequest(err):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleVMVNC(w http.ResponseWriter, r *http.Request) {

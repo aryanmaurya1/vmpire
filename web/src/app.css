@@ -36,6 +36,10 @@ body {
   font-size: 14px;
 }
 
+body:has(.modal-backdrop) {
+  overflow: hidden;
+}
+
 input,
 select,
 button {

@@ -10,7 +10,10 @@ metadata:
   name: vmpire
 rules:
   - apiGroups: ["kubevirt.io"]
-    resources: ["virtualmachines", "virtualmachineinstances"]
+    resources: ["virtualmachines"]
+    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+  - apiGroups: ["kubevirt.io"]
+    resources: ["virtualmachineinstances"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["subresources.kubevirt.io"]
     resources:

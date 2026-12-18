@@ -48,6 +48,10 @@ export interface VMDetail extends VM {
   preference?: string;
   guestOS?: string;
   hostname?: string;
+  cpuCores?: number;
+  memoryGuest?: string;
+  defaultUsername?: string;
+  defaultPassword?: string;
   labels?: Record<string, string>;
   disks?: VMDisk[];
   interfaces?: VMInterface[];
@@ -119,6 +123,72 @@ export async function fetchVMs(namespace = ''): Promise<VM[]> {
 export async function fetchVMDetail(namespace: string, name: string): Promise<VMDetail> {
   const res = await fetch(`api/vms/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`);
   return parseJSON<VMDetail>(res);
+}
+
+export interface VMUpdate {
+  cpu?: number;
+  memory?: string;
+  runStrategy?: string;
+  hostname?: string;
+  labels?: Record<string, string>;
+}
+
+export async function updateVM(
+  namespace: string,
+  name: string,
+  payload: VMUpdate
+): Promise<VMDetail> {
+  const res = await fetch(`api/vms/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJSON<VMDetail>(res);
+}
+
+export interface VMTemplate {
+  id: string;
+  name: string;
+  os: string;
+  size: 'small' | 'medium';
+  cpu: number;
+  memory: string;
+  disk: string;
+  imageUrl: string;
+  description: string;
+}
+
+export async function fetchTemplates(): Promise<VMTemplate[]> {
+  const res = await fetch('api/templates');
+  const data = await parseJSON<{ items: VMTemplate[] }>(res);
+  return data.items ?? [];
+}
+
+export interface ProvisionRequest {
+  templateId: string;
+  name?: string;
+  namespace?: string;
+  cpu?: number;
+  memory?: string;
+  disk?: string;
+  networkType?: 'masquerade' | 'bridge' | 'multus';
+  networkName?: string;
+}
+
+export async function provisionVM(payload: ProvisionRequest): Promise<VM> {
+  const res = await fetch('api/vms', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJSON<VM>(res);
+}
+
+export async function deleteVM(namespace: string, name: string): Promise<void> {
+  const res = await fetch(`api/vms/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+  });
+  await parseJSON<{ status: string }>(res);
 }
 
 export type VMAction = 'start' | 'stop' | 'restart';

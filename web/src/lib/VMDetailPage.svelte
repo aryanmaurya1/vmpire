@@ -8,13 +8,12 @@
     detail: VMDetail | null;
     loading: boolean;
     error: string;
-    busy?: VMAction;
+    busy?: VMAction | 'delete';
     copiedKey: string;
     onBack: () => void;
-    onRefresh: () => void;
     onCopyIP: (key: string, ip: string) => void;
     statusClass: (status: string) => string;
-    actionButtons: Snippet<[VM, VMAction?]>;
+    actionButtons: Snippet<[VM, (VMAction | 'delete')?]>;
   }
 
   let {
@@ -25,7 +24,6 @@
     busy,
     copiedKey,
     onBack,
-    onRefresh,
     onCopyIP,
     statusClass,
     actionButtons,
@@ -70,19 +68,6 @@
     </button>
 
     <div class="detail-actions">
-      <button
-        type="button"
-        class="icon-btn"
-        class:spinning={loading}
-        onclick={onRefresh}
-        aria-label="Refresh VM details"
-        title="Refresh"
-      >
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-          <polyline points="21 3 21 9 15 9" />
-        </svg>
-      </button>
       {@render actionButtons(current, busy)}
     </div>
   </div>
@@ -169,6 +154,14 @@
           <dt>Guest OS</dt>
           <dd>{detail?.guestOS || '—'}</dd>
         </div>
+        {#if detail?.defaultUsername || detail?.defaultPassword}
+          <div class="kv-row">
+            <dt>Default Login</dt>
+            <dd class="mono">
+              {[detail.defaultUsername, detail.defaultPassword].filter(Boolean).join(' / ')}
+            </dd>
+          </div>
+        {/if}
       </dl>
     </section>
 
@@ -589,16 +582,5 @@
   }
   .copy-btn.copied {
     color: var(--green);
-  }
-  .icon-btn.spinning svg {
-    animation: spin 0.9s linear infinite;
-  }
-  @keyframes spin {
-    from {
-      transform: rotate(0deg);
-    }
-    to {
-      transform: rotate(360deg);
-    }
   }
 </style>

@@ -2,6 +2,9 @@ package kube
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -15,6 +18,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -91,13 +95,314 @@ type VMDetail struct {
 	MachineType  string            `json:"machineType,omitempty"`
 	Instancetype string            `json:"instancetype,omitempty"`
 	Preference   string            `json:"preference,omitempty"`
-	GuestOS      string            `json:"guestOS,omitempty"`
-	Hostname     string            `json:"hostname,omitempty"`
-	Labels       map[string]string `json:"labels,omitempty"`
+	GuestOS         string            `json:"guestOS,omitempty"`
+	Hostname        string            `json:"hostname,omitempty"`
+	CPUCores        int64             `json:"cpuCores,omitempty"`
+	MemoryGuest     string            `json:"memoryGuest,omitempty"`
+	DefaultUsername string            `json:"defaultUsername,omitempty"`
+	DefaultPassword string            `json:"defaultPassword,omitempty"`
+	Labels          map[string]string `json:"labels,omitempty"`
 	Disks        []VMDisk          `json:"disks,omitempty"`
 	Interfaces   []VMInterface     `json:"interfaces,omitempty"`
 	Conditions   []VMCondition     `json:"conditions,omitempty"`
 }
+
+// VMUpdate represents mutable fields for updating a VM specification.
+type VMUpdate struct {
+	CPU         *int64            `json:"cpu,omitempty"`
+	Memory      *string           `json:"memory,omitempty"`
+	RunStrategy *string           `json:"runStrategy,omitempty"`
+	Hostname    *string           `json:"hostname,omitempty"`
+	Labels      map[string]string `json:"labels,omitempty"`
+}
+
+// VMTemplate defines a preset QCOW2 cloud-image VM template.
+type VMTemplate struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	OS          string `json:"os"`
+	Size        string `json:"size"` // "small" or "medium"
+	CPU         int64  `json:"cpu"`
+	Memory      string `json:"memory"`
+	Disk        string `json:"disk"`
+	ImageURL    string `json:"imageUrl"`
+	Description string `json:"description"`
+}
+
+// VMTemplates returns the built-in Small and Medium QCOW2 cloud-image templates.
+func VMTemplates() []VMTemplate {
+	return []VMTemplate{
+		{
+			ID:          "debian-12-small",
+			Name:        "Debian 12 (Bookworm)",
+			OS:          "Debian 12",
+			Size:        "small",
+			CPU:         1,
+			Memory:      "1Gi",
+			Disk:        "10Gi",
+			ImageURL:    "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2",
+			Description: "Lightweight Debian 12 QCOW2 cloud image",
+		},
+		{
+			ID:          "ubuntu-2404-small",
+			Name:        "Ubuntu 24.04 LTS",
+			OS:          "Ubuntu 24.04",
+			Size:        "small",
+			CPU:         1,
+			Memory:      "1Gi",
+			Disk:        "10Gi",
+			ImageURL:    "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
+			Description: "Ubuntu 24.04 Noble QCOW2 cloud image",
+		},
+		{
+			ID:          "almalinux-9-small",
+			Name:        "AlmaLinux 9",
+			OS:          "AlmaLinux 9",
+			Size:        "small",
+			CPU:         1,
+			Memory:      "1Gi",
+			Disk:        "10Gi",
+			ImageURL:    "https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2",
+			Description: "Enterprise Linux 9 QCOW2 cloud image",
+		},
+		{
+			ID:          "ubuntu-2404-medium",
+			Name:        "Ubuntu 24.04 LTS",
+			OS:          "Ubuntu 24.04",
+			Size:        "medium",
+			CPU:         2,
+			Memory:      "4Gi",
+			Disk:        "20Gi",
+			ImageURL:    "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
+			Description: "Ubuntu 24.04 Noble QCOW2 cloud image",
+		},
+		{
+			ID:          "debian-12-medium",
+			Name:        "Debian 12 (Bookworm)",
+			OS:          "Debian 12",
+			Size:        "medium",
+			CPU:         2,
+			Memory:      "4Gi",
+			Disk:        "20Gi",
+			ImageURL:    "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2",
+			Description: "Debian 12 Bookworm QCOW2 cloud image",
+		},
+		{
+			ID:          "rocky-9-medium",
+			Name:        "Rocky Linux 9",
+			OS:          "Rocky Linux 9",
+			Size:        "medium",
+			CPU:         2,
+			Memory:      "4Gi",
+			Disk:        "20Gi",
+			ImageURL:    "https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2",
+			Description: "Rocky Linux 9 QCOW2 cloud image",
+		},
+	}
+}
+
+// ProvisionRequest defines customizable parameters when provisioning a VM from a template.
+type ProvisionRequest struct {
+	TemplateID  string `json:"templateId"`
+	Name        string `json:"name,omitempty"`
+	Namespace   string `json:"namespace,omitempty"`
+	CPU         *int64 `json:"cpu,omitempty"`
+	Memory      string `json:"memory,omitempty"`
+	Disk        string `json:"disk,omitempty"`
+	NetworkType string `json:"networkType,omitempty"`
+	NetworkName string `json:"networkName,omitempty"`
+}
+
+// ProvisionFromTemplate creates a new VirtualMachine backed by a DataVolume QCOW2 image.
+func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest) (VM, error) {
+	namespace := strings.TrimSpace(req.Namespace)
+	if namespace == "" {
+		namespace = "default"
+	}
+
+	var tpl *VMTemplate
+	for _, t := range VMTemplates() {
+		if t.ID == req.TemplateID {
+			copyT := t
+			tpl = &copyT
+			break
+		}
+	}
+	if tpl == nil {
+		return VM{}, fmt.Errorf("%w: unknown template %q", ErrInvalidVMUpdate, req.TemplateID)
+	}
+
+	vmName := strings.TrimSpace(req.Name)
+	if vmName == "" {
+		suffixBytes := make([]byte, 2)
+		_, _ = rand.Read(suffixBytes)
+		vmName = fmt.Sprintf("%s-%s", tpl.ID, hex.EncodeToString(suffixBytes))
+	}
+
+	cpuCores := tpl.CPU
+	if req.CPU != nil {
+		if *req.CPU < 1 || *req.CPU > 256 {
+			return VM{}, fmt.Errorf("%w: cpu must be between 1 and 256", ErrInvalidVMUpdate)
+		}
+		cpuCores = *req.CPU
+	}
+
+	memory := tpl.Memory
+	if strings.TrimSpace(req.Memory) != "" {
+		memStr := strings.TrimSpace(req.Memory)
+		qty, err := resource.ParseQuantity(memStr)
+		if err != nil || qty.Sign() <= 0 {
+			return VM{}, fmt.Errorf("%w: invalid memory quantity %q", ErrInvalidVMUpdate, req.Memory)
+		}
+		memory = memStr
+	}
+
+	disk := tpl.Disk
+	if strings.TrimSpace(req.Disk) != "" {
+		diskStr := strings.TrimSpace(req.Disk)
+		qty, err := resource.ParseQuantity(diskStr)
+		if err != nil || qty.Sign() <= 0 {
+			return VM{}, fmt.Errorf("%w: invalid disk quantity %q", ErrInvalidVMUpdate, req.Disk)
+		}
+		disk = diskStr
+	}
+
+	netType := strings.TrimSpace(req.NetworkType)
+	if netType == "" {
+		netType = "masquerade"
+	}
+	var ifaceSpec map[string]any
+	var netSpec map[string]any
+	switch netType {
+	case "masquerade":
+		ifaceSpec = map[string]any{"name": "default", "masquerade": map[string]any{}}
+		netSpec = map[string]any{"name": "default", "pod": map[string]any{}}
+	case "bridge":
+		ifaceSpec = map[string]any{"name": "default", "bridge": map[string]any{}}
+		netSpec = map[string]any{"name": "default", "pod": map[string]any{}}
+	case "multus":
+		netName := strings.TrimSpace(req.NetworkName)
+		if netName == "" {
+			return VM{}, fmt.Errorf("%w: multus networkName is required", ErrInvalidVMUpdate)
+		}
+		ifaceSpec = map[string]any{"name": "default", "bridge": map[string]any{}}
+		netSpec = map[string]any{"name": "default", "multus": map[string]any{"networkName": netName}}
+	default:
+		return VM{}, fmt.Errorf("%w: unsupported networkType %q", ErrInvalidVMUpdate, netType)
+	}
+
+	dvName := vmName + "-rootdisk"
+	cloudInit := fmt.Sprintf("#cloud-config\nhostname: %s\nssh_pwauth: true\nchpasswd:\n  list: |\n    root:vmpire\n  expire: false\n", vmName)
+
+	vmObj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "kubevirt.io/v1",
+			"kind":       "VirtualMachine",
+			"metadata": map[string]any{
+				"name":      vmName,
+				"namespace": namespace,
+				"labels": map[string]any{
+					"vmpire.io/template": tpl.ID,
+					"vmpire.io/size":     tpl.Size,
+				},
+			},
+			"spec": map[string]any{
+				"runStrategy": "Always",
+				"dataVolumeTemplates": []any{
+					map[string]any{
+						"metadata": map[string]any{
+							"name": dvName,
+						},
+						"spec": map[string]any{
+							"source": map[string]any{
+								"http": map[string]any{
+									"url": tpl.ImageURL,
+								},
+							},
+							"storage": map[string]any{
+								"accessModes": []any{"ReadWriteOnce"},
+								"resources": map[string]any{
+									"requests": map[string]any{
+										"storage": disk,
+									},
+								},
+							},
+						},
+					},
+				},
+				"template": map[string]any{
+					"metadata": map[string]any{
+						"labels": map[string]any{
+							"vmpire.io/vm": vmName,
+						},
+					},
+					"spec": map[string]any{
+						"domain": map[string]any{
+							"cpu": map[string]any{
+								"cores":   cpuCores,
+								"sockets": int64(1),
+								"threads": int64(1),
+							},
+							"memory": map[string]any{
+								"guest": memory,
+							},
+							"devices": map[string]any{
+								"disks": []any{
+									map[string]any{
+										"name":      "rootdisk",
+										"bootOrder": int64(1),
+										"disk": map[string]any{
+											"bus": "virtio",
+										},
+									},
+									map[string]any{
+										"name": "cloudinitdisk",
+										"disk": map[string]any{
+											"bus": "virtio",
+										},
+									},
+								},
+								"interfaces": []any{ifaceSpec},
+							},
+						},
+						"networks": []any{netSpec},
+						"volumes": []any{
+							map[string]any{
+								"name": "rootdisk",
+								"dataVolume": map[string]any{
+									"name": dvName,
+								},
+							},
+							map[string]any{
+								"name": "cloudinitdisk",
+								"cloudInitNoCloud": map[string]any{
+									"userData": cloudInit,
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	created, err := c.Dynamic.Resource(vmGVR).Namespace(namespace).Create(ctx, vmObj, metav1.CreateOptions{})
+	if err != nil {
+		return VM{}, fmt.Errorf("create vm %s/%s: %w", namespace, vmName, err)
+	}
+
+	return buildVM(*created, unstructured.Unstructured{}, false, map[string]string{
+		namespace + "/" + dvName: disk,
+	}), nil
+}
+
+// DeleteVM deletes a VirtualMachine (and its owned DataVolume/PVC).
+func (c *Client) DeleteVM(ctx context.Context, namespace, name string) error {
+	return c.Dynamic.Resource(vmGVR).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
+}
+
+// ErrInvalidVMUpdate indicates a client validation error when updating a VM.
+var ErrInvalidVMUpdate = errors.New("invalid vm update")
 
 // Client wraps Kubernetes dynamic and typed clients for KubeVirt operations.
 type Client struct {
@@ -259,11 +564,100 @@ func (c *Client) GetVM(ctx context.Context, namespace, name string) (VMDetail, e
 		}
 	}
 
+	if vmDomain, ok, _ := unstructured.NestedMap(vmObj.Object, "spec", "template", "spec", "domain"); ok {
+		detail.CPUCores = extractCPUCount(vmDomain)
+		detail.MemoryGuest = extractMemory(vmDomain)
+	}
+
 	detail.Disks = extractDisks(*vmObj, vmiObj, hasVMI, pvcByName)
 	detail.Interfaces = extractInterfaces(*vmObj, vmiObj, hasVMI)
 	detail.Conditions = extractConditions(*vmObj)
+	detail.DefaultUsername, detail.DefaultPassword = extractCloudInitCredentials(*vmObj)
 
 	return detail, nil
+}
+
+// UpdateVM validates and applies specification updates to a VirtualMachine.
+func (c *Client) UpdateVM(ctx context.Context, namespace, name string, req VMUpdate) (VMDetail, error) {
+	if req.RunStrategy != nil {
+		switch *req.RunStrategy {
+		case "Always", "RerunOnFailure", "Manual", "Halted", "Once":
+		default:
+			return VMDetail{}, fmt.Errorf("%w: unsupported runStrategy %q", ErrInvalidVMUpdate, *req.RunStrategy)
+		}
+	}
+	if req.CPU != nil && (*req.CPU < 1 || *req.CPU > 256) {
+		return VMDetail{}, fmt.Errorf("%w: cpu must be between 1 and 256", ErrInvalidVMUpdate)
+	}
+	if req.Memory != nil {
+		memStr := strings.TrimSpace(*req.Memory)
+		qty, err := resource.ParseQuantity(memStr)
+		if err != nil || qty.Sign() <= 0 {
+			return VMDetail{}, fmt.Errorf("%w: invalid memory quantity %q", ErrInvalidVMUpdate, *req.Memory)
+		}
+		req.Memory = &memStr
+	}
+
+	vmObj, err := c.Dynamic.Resource(vmGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return VMDetail{}, err
+	}
+
+	if (req.CPU != nil || req.Memory != nil) {
+		if it, ok, _ := unstructured.NestedString(vmObj.Object, "spec", "instancetype", "name"); ok && it != "" {
+			return VMDetail{}, fmt.Errorf("%w: CPU and memory are managed by instance type %q", ErrInvalidVMUpdate, it)
+		}
+	}
+
+	if req.RunStrategy != nil {
+		unstructured.RemoveNestedField(vmObj.Object, "spec", "running")
+		if err := unstructured.SetNestedField(vmObj.Object, *req.RunStrategy, "spec", "runStrategy"); err != nil {
+			return VMDetail{}, fmt.Errorf("set runStrategy: %w", err)
+		}
+	}
+
+	if req.CPU != nil {
+		if err := unstructured.SetNestedField(vmObj.Object, *req.CPU, "spec", "template", "spec", "domain", "cpu", "cores"); err != nil {
+			return VMDetail{}, fmt.Errorf("set cpu cores: %w", err)
+		}
+		_ = unstructured.SetNestedField(vmObj.Object, int64(1), "spec", "template", "spec", "domain", "cpu", "sockets")
+		_ = unstructured.SetNestedField(vmObj.Object, int64(1), "spec", "template", "spec", "domain", "cpu", "threads")
+	}
+
+	if req.Memory != nil {
+		if err := unstructured.SetNestedField(vmObj.Object, *req.Memory, "spec", "template", "spec", "domain", "memory", "guest"); err != nil {
+			return VMDetail{}, fmt.Errorf("set memory guest: %w", err)
+		}
+		if _, ok, _ := unstructured.NestedString(vmObj.Object, "spec", "template", "spec", "domain", "resources", "requests", "memory"); ok {
+			_ = unstructured.SetNestedField(vmObj.Object, *req.Memory, "spec", "template", "spec", "domain", "resources", "requests", "memory")
+		}
+	}
+
+	if req.Hostname != nil {
+		hn := strings.TrimSpace(*req.Hostname)
+		if hn == "" {
+			unstructured.RemoveNestedField(vmObj.Object, "spec", "template", "spec", "hostname")
+		} else if err := unstructured.SetNestedField(vmObj.Object, hn, "spec", "template", "spec", "hostname"); err != nil {
+			return VMDetail{}, fmt.Errorf("set hostname: %w", err)
+		}
+	}
+
+	if req.Labels != nil {
+		cleaned := make(map[string]string, len(req.Labels))
+		for k, v := range req.Labels {
+			k = strings.TrimSpace(k)
+			if k != "" {
+				cleaned[k] = strings.TrimSpace(v)
+			}
+		}
+		vmObj.SetLabels(cleaned)
+	}
+
+	if _, err := c.Dynamic.Resource(vmGVR).Namespace(namespace).Update(ctx, vmObj, metav1.UpdateOptions{}); err != nil {
+		return VMDetail{}, fmt.Errorf("update vm %s/%s: %w", namespace, name, err)
+	}
+
+	return c.GetVM(ctx, namespace, name)
 }
 
 func pvcSize(pvc corev1.PersistentVolumeClaim) string {
@@ -472,7 +866,7 @@ func findVolumeClaimName(obj unstructured.Unstructured, volumeName string, volum
 	return ""
 }
 
-func extractCPU(domain map[string]any) string {
+func extractCPUCount(domain map[string]any) int64 {
 	cores, hasCores, _ := unstructured.NestedInt64(domain, "cpu", "cores")
 	sockets, hasSockets, _ := unstructured.NestedInt64(domain, "cpu", "sockets")
 	threads, hasThreads, _ := unstructured.NestedInt64(domain, "cpu", "threads")
@@ -487,7 +881,14 @@ func extractCPU(domain map[string]any) string {
 		if threads <= 0 {
 			threads = 1
 		}
-		return fmt.Sprintf("%d vCPU", cores*sockets*threads)
+		return cores * sockets * threads
+	}
+	return 0
+}
+
+func extractCPU(domain map[string]any) string {
+	if count := extractCPUCount(domain); count > 0 {
+		return fmt.Sprintf("%d vCPU", count)
 	}
 
 	if reqCPU, ok, _ := unstructured.NestedString(domain, "resources", "requests", "cpu"); ok && reqCPU != "" {
@@ -780,4 +1181,66 @@ func extractConditions(vmObj unstructured.Unstructured) []VMCondition {
 		}
 	}
 	return conds
+}
+
+func extractCloudInitCredentials(vmObj unstructured.Unstructured) (username, password string) {
+	volumes, ok, _ := unstructured.NestedSlice(vmObj.Object, "spec", "template", "spec", "volumes")
+	if !ok {
+		return "", ""
+	}
+	for _, raw := range volumes {
+		v, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, key := range []string{"cloudInitNoCloud", "cloudInitConfigDrive"} {
+			ci, ok := v[key].(map[string]any)
+			if !ok {
+				continue
+			}
+			userData, _ := ci["userData"].(string)
+			if userData == "" {
+				continue
+			}
+			if u, p := parseCloudInitCredentials(userData); u != "" || p != "" {
+				return u, p
+			}
+		}
+	}
+	return "", ""
+}
+
+func parseCloudInitCredentials(userData string) (username, password string) {
+	lines := strings.Split(userData, "\n")
+	inChpasswd := false
+	inList := false
+	for _, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "chpasswd:") {
+			inChpasswd = true
+			inList = false
+			continue
+		}
+		if inChpasswd && strings.HasPrefix(trimmed, "list:") {
+			inList = true
+			continue
+		}
+		if inList {
+			if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") {
+				inChpasswd = false
+				inList = false
+			} else if idx := strings.Index(trimmed, ":"); idx > 0 {
+				return strings.TrimSpace(trimmed[:idx]), strings.TrimSpace(trimmed[idx+1:])
+			}
+		}
+		if strings.HasPrefix(trimmed, "user:") && username == "" {
+			username = strings.TrimSpace(strings.TrimPrefix(trimmed, "user:"))
+		} else if strings.HasPrefix(trimmed, "password:") && password == "" {
+			password = strings.TrimSpace(strings.TrimPrefix(trimmed, "password:"))
+		}
+	}
+	return username, password
 }
