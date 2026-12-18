@@ -305,21 +305,22 @@ func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest
 	if netType == "" {
 		netType = "masquerade"
 	}
+	macAddr := generateMACAddress()
 	var ifaceSpec map[string]any
 	var netSpec map[string]any
 	switch netType {
 	case "masquerade":
-		ifaceSpec = map[string]any{"name": "default", "masquerade": map[string]any{}}
+		ifaceSpec = map[string]any{"name": "default", "macAddress": macAddr, "masquerade": map[string]any{}}
 		netSpec = map[string]any{"name": "default", "pod": map[string]any{}}
 	case "bridge":
-		ifaceSpec = map[string]any{"name": "default", "bridge": map[string]any{}}
+		ifaceSpec = map[string]any{"name": "default", "macAddress": macAddr, "bridge": map[string]any{}}
 		netSpec = map[string]any{"name": "default", "pod": map[string]any{}}
 	case "multus":
 		netName := strings.TrimSpace(req.NetworkName)
 		if netName == "" {
 			return VM{}, fmt.Errorf("%w: multus networkName is required", ErrInvalidVMUpdate)
 		}
-		ifaceSpec = map[string]any{"name": "default", "bridge": map[string]any{}}
+		ifaceSpec = map[string]any{"name": "default", "macAddress": macAddr, "bridge": map[string]any{}}
 		netSpec = map[string]any{"name": "default", "multus": map[string]any{"networkName": netName}}
 	default:
 		return VM{}, fmt.Errorf("%w: unsupported networkType %q", ErrInvalidVMUpdate, netType)
@@ -428,6 +429,14 @@ func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest
 	return buildVM(*created, unstructured.Unstructured{}, false, map[string]string{
 		namespace + "/" + dvName: disk,
 	}), nil
+}
+
+func generateMACAddress() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	// Set locally administered bit (0x02) and clear multicast bit (0x01).
+	b[0] = (b[0] | 0x02) & 0xfe
+	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3], b[4], b[5])
 }
 
 func generateFunnyVMName(templateID string) string {
@@ -597,6 +606,9 @@ func (c *Client) ListVMs(ctx context.Context, namespace string) ([]VM, error) {
 	}
 
 	sort.Slice(vms, func(i, j int) bool {
+		if vms[i].Protected != vms[j].Protected {
+			return vms[i].Protected
+		}
 		if vms[i].Namespace != vms[j].Namespace {
 			return vms[i].Namespace < vms[j].Namespace
 		}

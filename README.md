@@ -14,8 +14,8 @@ vmpire is a lightweight virtual machine manager with a Go API server and an embe
 - VM information page (overview, compute sizing, network interfaces, storage/disks, conditions, labels, and default cloud-init login)
 - Embedded **noVNC** WebSocket console tab on the VM information page
 - VM actions: start, restart, shutdown, edit (`runStrategy`, vCPUs, memory, hostname, labels), and delete
-- **VM Protection** toggle (`vmpire.io/protected`) to prevent accidental edits or deletion (password-protected to unlock)
-- **Quick Provision Templates** (`Mini`, `Small`, `Medium` QCOW2 cloud images: Alpine 3.21, Debian 12, Ubuntu 24.04, AlmaLinux 9, Rocky Linux 9) with editable `<distroname>-<funny-name>` defaults, customizable vCPUs, memory, disk size, networking (Pod Masquerade, Pod Bridge, or Multus network dropdown), and optional root SSH password setup
+- **VM Protection** toggle (`vmpire.io/protected`) to prevent accidental edits or deletion (password-protected to unlock; protected VMs are sorted first in the list)
+- **Quick Provision Templates** (`Mini`, `Small`, `Medium` QCOW2 cloud images: Alpine 3.21, Debian 12, Ubuntu 24.04, AlmaLinux 9, Rocky Linux 9) with editable `<distroname>-<funny-name>` defaults, a fixed generated MAC address for stable IPs across reboots, customizable vCPUs, memory, disk size, networking (Pod Masquerade, Pod Bridge, or Multus network dropdown), and optional root SSH password setup
 - Light/dark theme toggle
 - Works behind subpath reverse proxies (relative API/base paths)
 

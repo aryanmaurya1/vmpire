@@ -81,13 +81,15 @@
   );
 
   let filteredVMs = $derived(
-    allVMs.filter((vm) => {
-      if (selectedNamespace && vm.namespace !== selectedNamespace) return false;
-      if (search.trim() && !vm.name.toLowerCase().includes(search.trim().toLowerCase())) {
-        return false;
-      }
-      return true;
-    })
+    allVMs
+      .filter((vm) => {
+        if (selectedNamespace && vm.namespace !== selectedNamespace) return false;
+        if (search.trim() && !vm.name.toLowerCase().includes(search.trim().toLowerCase())) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => Number(Boolean(b.protected)) - Number(Boolean(a.protected)))
   );
 
   function statusClass(status: string): string {
@@ -923,7 +925,7 @@
                 </div>
                 <button
                   type="button"
-                  class="icon-btn provision-icon-btn"
+                  class="icon-btn"
                   onclick={() => openProvisionModal(tpl)}
                   aria-label={`Provision ${tpl.name} (${tpl.size})`}
                   title="Provision VM"
@@ -1531,11 +1533,25 @@
   .template-name {
     font-weight: 600;
     font-size: 14px;
+    line-height: 1.3;
+    min-height: calc(2 * 1.3em);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
   }
   .template-desc {
     color: var(--muted);
     font-size: 12px;
-    margin-top: 2px;
+    line-height: 1.35;
+    min-height: calc(2 * 1.35em);
+    margin-top: 4px;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
   }
   .size-badge {
     text-transform: uppercase;
@@ -1575,13 +1591,5 @@
     border-radius: 4px;
     padding: 1px 6px;
     font-size: 11px;
-  }
-  .provision-icon-btn {
-    background: var(--blue);
-    border-color: var(--blue);
-    color: #fff;
-  }
-  .provision-icon-btn:hover {
-    opacity: 0.9;
   }
 </style>
