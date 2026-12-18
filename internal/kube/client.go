@@ -129,9 +129,20 @@ type VMTemplate struct {
 	Description string `json:"description"`
 }
 
-// VMTemplates returns the built-in Small and Medium QCOW2 cloud-image templates.
+// VMTemplates returns the built-in Mini, Small, and Medium QCOW2 cloud-image templates.
 func VMTemplates() []VMTemplate {
 	return []VMTemplate{
+		{
+			ID:          "alpine-321-mini",
+			Name:        "Alpine Linux 3.21",
+			OS:          "Alpine 3.21",
+			Size:        "mini",
+			CPU:         1,
+			Memory:      "512Mi",
+			Disk:        "4Gi",
+			ImageURL:    "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/cloud/nocloud_alpine-3.21.0-x86_64-bios-cloudinit-r0.qcow2",
+			Description: "Minimal Alpine 3.21 QCOW2 cloud image",
+		},
 		{
 			ID:          "debian-12-small",
 			Name:        "Debian 12 (Bookworm)",

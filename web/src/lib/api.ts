@@ -150,7 +150,7 @@ export interface VMTemplate {
   id: string;
   name: string;
   os: string;
-  size: 'small' | 'medium';
+  size: 'mini' | 'small' | 'medium';
   cpu: number;
   memory: string;
   disk: string;

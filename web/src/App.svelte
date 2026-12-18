@@ -770,7 +770,12 @@
               <div class="template-top">
                 <div class="template-title-wrap">
                   <div class="distro-logo" aria-hidden="true">
-                    {#if tpl.os.toLowerCase().includes('debian')}
+                    {#if tpl.os.toLowerCase().includes('alpine')}
+                      <svg viewBox="0 0 24 24" fill="none">
+                        <polygon points="12,3 21,8.2 21,15.8 12,21 3,15.8 3,8.2" fill="#0d597f" />
+                        <path d="M5.5 15.5l4-5.5 2.5 3.2 2.5-4.2 4 6.5h-13z" fill="#fff" />
+                      </svg>
+                    {:else if tpl.os.toLowerCase().includes('debian')}
                       <svg viewBox="0 0 24 24" fill="none">
                         <circle cx="12" cy="12" r="10" fill="#a80030" fill-opacity="0.14" />
                         <path
@@ -1356,6 +1361,10 @@
     background: rgba(59, 130, 246, 0.14);
     color: var(--blue);
     flex-shrink: 0;
+  }
+  .size-badge.mini {
+    background: rgba(34, 197, 94, 0.14);
+    color: var(--green);
   }
   .size-badge.medium {
     background: rgba(245, 158, 11, 0.14);

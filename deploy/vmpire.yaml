@@ -104,3 +104,24 @@ spec:
       port: 8080
       targetPort: http
       protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vmpire
+  namespace: kube-system
+  labels:
+    app: vmpire
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: vmpire.lab.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: vmpire
+                port:
+                  name: http
