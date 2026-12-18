@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import {
     checkSession,
+    fetchVMDetail,
     fetchVMs,
     login,
     logout,
@@ -9,8 +10,10 @@
     UnauthorizedError,
     type VM,
     type VMAction,
+    type VMDetail,
   } from './lib/api';
   import { applyTheme, getInitialTheme, type Theme } from './lib/theme';
+  import VMDetailPage from './lib/VMDetailPage.svelte';
 
   let checkingAuth = $state(true);
   let authenticatedUser = $state<string | null>(null);
@@ -33,8 +36,30 @@
   let viewMode = $state<'table' | 'grid'>(
     localStorage.getItem('vmpire-view') === 'grid' ? 'grid' : 'table'
   );
+  let selectedVMRef = $state<{ namespace: string; name: string } | null>(null);
+  let vmDetail = $state<VMDetail | null>(null);
+  let detailLoading = $state(false);
+  let detailError = $state('');
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+  let selectedVM = $derived.by(() => {
+    if (!selectedVMRef) return null;
+    const found = allVMs.find(
+      (v) => v.namespace === selectedVMRef!.namespace && v.name === selectedVMRef!.name
+    );
+    if (found) return found;
+    if (vmDetail && vmDetail.namespace === selectedVMRef.namespace && vmDetail.name === selectedVMRef.name) {
+      return vmDetail;
+    }
+    return {
+      name: selectedVMRef.name,
+      namespace: selectedVMRef.namespace,
+      status: 'Loading',
+      ready: false,
+      createdAt: '',
+    } satisfies VM;
+  });
 
   let namespaces = $derived(
     [...new Set(allVMs.map((vm) => vm.namespace))].sort()
@@ -74,6 +99,68 @@
 
   function vmKey(vm: VM): string {
     return `${vm.namespace}/${vm.name}`;
+  }
+
+  function parseVMHash(): { namespace: string; name: string } | null {
+    const hash = window.location.hash;
+    if (!hash.startsWith('#vm/')) return null;
+    const rest = hash.slice(4);
+    const slash = rest.indexOf('/');
+    if (slash <= 0 || slash === rest.length - 1) return null;
+    return {
+      namespace: decodeURIComponent(rest.slice(0, slash)),
+      name: decodeURIComponent(rest.slice(slash + 1)),
+    };
+  }
+
+  async function loadVMDetail(namespace: string, name: string) {
+    detailLoading = true;
+    detailError = '';
+    try {
+      const detail = await fetchVMDetail(namespace, name);
+      if (selectedVMRef?.namespace === namespace && selectedVMRef?.name === name) {
+        vmDetail = detail;
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        authenticatedUser = null;
+        allVMs = [];
+        selectedVMRef = null;
+        vmDetail = null;
+        stopPolling();
+        return;
+      }
+      detailError = err instanceof Error ? err.message : String(err);
+    } finally {
+      detailLoading = false;
+    }
+  }
+
+  function openVM(vm: VM) {
+    selectedVMRef = { namespace: vm.namespace, name: vm.name };
+    vmDetail = null;
+    detailError = '';
+    const nextHash = `#vm/${encodeURIComponent(vm.namespace)}/${encodeURIComponent(vm.name)}`;
+    if (window.location.hash !== nextHash) {
+      window.location.hash = nextHash;
+    }
+    void loadVMDetail(vm.namespace, vm.name);
+  }
+
+  function closeVM() {
+    selectedVMRef = null;
+    vmDetail = null;
+    detailError = '';
+    if (window.location.hash.startsWith('#vm/')) {
+      window.location.hash = '';
+    }
+  }
+
+  function handleCardKeydown(event: KeyboardEvent, vm: VM) {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      openVM(vm);
+    }
   }
 
   async function copyIP(key: string, ip: string) {
@@ -125,6 +212,8 @@
       if (err instanceof UnauthorizedError) {
         authenticatedUser = null;
         allVMs = [];
+        selectedVMRef = null;
+        vmDetail = null;
         stopPolling();
         return;
       }
@@ -153,10 +242,15 @@
       error = '';
       allVMs = await fetchVMs();
       updatedAt = `Updated ${new Date().toLocaleTimeString()}`;
+      if (selectedVMRef) {
+        void loadVMDetail(selectedVMRef.namespace, selectedVMRef.name);
+      }
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         authenticatedUser = null;
         allVMs = [];
+        selectedVMRef = null;
+        vmDetail = null;
         stopPolling();
         return;
       }
@@ -189,17 +283,36 @@
     await logout();
     authenticatedUser = null;
     allVMs = [];
+    selectedVMRef = null;
+    vmDetail = null;
     loginPassword = '';
   }
 
   onMount(() => {
     applyTheme(theme);
+    const syncFromHash = () => {
+      const parsed = parseVMHash();
+      if (parsed) {
+        selectedVMRef = parsed;
+        vmDetail = null;
+        if (authenticatedUser) {
+          void loadVMDetail(parsed.namespace, parsed.name);
+        }
+      } else {
+        selectedVMRef = null;
+        vmDetail = null;
+        detailError = '';
+      }
+    };
+
+    window.addEventListener('hashchange', syncFromHash);
     (async () => {
       try {
         const session = await checkSession();
         if (session?.authenticated) {
           authenticatedUser = session.username;
           await loadVMs();
+          syncFromHash();
           startPolling();
         }
       } catch (err) {
@@ -209,7 +322,10 @@
       }
     })();
 
-    return () => stopPolling();
+    return () => {
+      stopPolling();
+      window.removeEventListener('hashchange', syncFromHash);
+    };
   });
 </script>
 
@@ -224,7 +340,10 @@
             type="button"
             class="icon-btn copy-btn"
             class:copied={copiedKey === key}
-            onclick={() => copyIP(key, ip)}
+            onclick={(e) => {
+              e.stopPropagation();
+              copyIP(key, ip);
+            }}
             aria-label={`Copy ${ip}`}
             title={copiedKey === key ? 'Copied!' : `Copy ${ip}`}
           >
@@ -253,7 +372,10 @@
       type="button"
       class="icon-btn"
       disabled={Boolean(busy)}
-      onclick={() => triggerAction(vm, 'start')}
+      onclick={(e) => {
+        e.stopPropagation();
+        triggerAction(vm, 'start');
+      }}
       aria-label={busy === 'start' ? 'Starting VM' : 'Start VM'}
       title={busy === 'start' ? 'Starting...' : 'Start'}
     >
@@ -267,7 +389,10 @@
       class="icon-btn"
       class:spinning={busy === 'restart'}
       disabled={Boolean(busy)}
-      onclick={() => triggerAction(vm, 'restart')}
+      onclick={(e) => {
+        e.stopPropagation();
+        triggerAction(vm, 'restart');
+      }}
       aria-label={busy === 'restart' ? 'Restarting VM' : 'Restart VM'}
       title={busy === 'restart' ? 'Restarting...' : 'Restart'}
     >
@@ -280,7 +405,10 @@
       type="button"
       class="icon-btn danger"
       disabled={Boolean(busy)}
-      onclick={() => triggerAction(vm, 'stop')}
+      onclick={(e) => {
+        e.stopPropagation();
+        triggerAction(vm, 'stop');
+      }}
       aria-label={busy === 'stop' ? 'Shutting down VM' : 'Shutdown VM'}
       title={busy === 'stop' ? 'Stopping...' : 'Shutdown'}
     >
@@ -293,9 +421,16 @@
 {/snippet}
 
 <header>
-  <h1>vmpire</h1>
+  <div class="brand">
+    <svg class="brand-logo" viewBox="0 0 64 64" aria-hidden="true">
+      <rect width="64" height="64" rx="14" fill="#0f1117" />
+      <path d="M16 18l16 28 16-28" fill="none" stroke="#3b82f6" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M25 22l3 8 4-8 4 8 3-8" fill="none" stroke="#ef4444" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+    <h1>vmpire</h1>
+  </div>
   <div class="controls">
-    {#if authenticatedUser}
+    {#if authenticatedUser && !selectedVM}
       <input bind:value={search} type="search" placeholder="Filter by name..." />
       <select bind:value={selectedNamespace}>
         <option value="">All namespaces</option>
@@ -403,6 +538,20 @@
         </button>
       </form>
     </div>
+  {:else if selectedVM}
+    <VMDetailPage
+      vm={selectedVM}
+      detail={vmDetail}
+      loading={detailLoading}
+      error={detailError}
+      busy={pendingActions[vmKey(selectedVM)]}
+      {copiedKey}
+      onBack={closeVM}
+      onRefresh={() => loadVMDetail(selectedVM.namespace, selectedVM.name)}
+      onCopyIP={copyIP}
+      {statusClass}
+      {actionButtons}
+    />
   {:else}
     <div class="meta">
       <span>
@@ -439,7 +588,12 @@
           {:else}
             {#each filteredVMs as vm (`${vm.namespace}/${vm.name}`)}
               {@const busy = pendingActions[vmKey(vm)]}
-              <tr>
+              <tr
+                class="vm-row-clickable"
+                tabindex="0"
+                onclick={() => openVM(vm)}
+                onkeydown={(e) => handleCardKeydown(e, vm)}
+              >
                 <td><strong>{vm.name}</strong></td>
                 <td class="mono">{vm.namespace}</td>
                 <td><span class={`badge ${statusClass(vm.status)}`}>{vm.status}</span></td>
@@ -465,7 +619,13 @@
       <div class="vm-grid">
         {#each filteredVMs as vm (`${vm.namespace}/${vm.name}`)}
           {@const busy = pendingActions[vmKey(vm)]}
-          <div class="vm-card">
+          <div
+            class="vm-card"
+            role="button"
+            tabindex="0"
+            onclick={() => openVM(vm)}
+            onkeydown={(e) => handleCardKeydown(e, vm)}
+          >
             <div class="vm-card-head">
               <div>
                 <div class="vm-name">{vm.name}</div>
@@ -552,6 +712,19 @@
     font-size: 16px;
     font-weight: 600;
     letter-spacing: 0.2px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-logo {
+    width: 24px;
+    height: 24px;
+    display: block;
+    flex-shrink: 0;
+    border-radius: 6px;
+    border: 1px solid var(--border);
   }
   .controls {
     display: flex;
@@ -675,6 +848,18 @@
   tr:last-child td {
     border-bottom: none;
   }
+  .vm-row-clickable {
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+  }
+  .vm-row-clickable:hover {
+    background: rgba(59, 130, 246, 0.06);
+  }
+  .vm-row-clickable:focus-visible,
+  .vm-card:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: -2px;
+  }
   .badge {
     display: inline-flex;
     align-items: center;
@@ -722,6 +907,11 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+    cursor: pointer;
+    transition: border-color 0.15s ease;
+  }
+  .vm-card:hover {
+    border-color: var(--blue);
   }
   .vm-card-head {
     display: flex;

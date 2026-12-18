@@ -11,6 +11,49 @@ export interface VM {
   createdAt: string;
 }
 
+export interface VMDisk {
+  name: string;
+  bootOrder?: number;
+  bus?: string;
+  type?: string;
+  volumeType?: string;
+  claimName?: string;
+  size?: string;
+  storageClass?: string;
+  pvcStatus?: string;
+}
+
+export interface VMInterface {
+  name: string;
+  network?: string;
+  model?: string;
+  type?: string;
+  mac?: string;
+  ips?: string[];
+  interfaceName?: string;
+}
+
+export interface VMCondition {
+  type: string;
+  status: string;
+  reason?: string;
+  message?: string;
+  lastTransitionTime?: string;
+}
+
+export interface VMDetail extends VM {
+  runStrategy?: string;
+  machineType?: string;
+  instancetype?: string;
+  preference?: string;
+  guestOS?: string;
+  hostname?: string;
+  labels?: Record<string, string>;
+  disks?: VMDisk[];
+  interfaces?: VMInterface[];
+  conditions?: VMCondition[];
+}
+
 export interface VMListResponse {
   items: VM[];
   count: number;
@@ -71,6 +114,11 @@ export async function fetchVMs(namespace = ''): Promise<VM[]> {
   const res = await fetch(`api/vms${query}`);
   const data = await parseJSON<VMListResponse>(res);
   return data.items ?? [];
+}
+
+export async function fetchVMDetail(namespace: string, name: string): Promise<VMDetail> {
+  const res = await fetch(`api/vms/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`);
+  return parseJSON<VMDetail>(res);
 }
 
 export type VMAction = 'start' | 'stop' | 'restart';
