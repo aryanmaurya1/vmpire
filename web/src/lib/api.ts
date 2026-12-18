@@ -165,6 +165,12 @@ export async function fetchTemplates(): Promise<VMTemplate[]> {
   return data.items ?? [];
 }
 
+export async function fetchNetworks(): Promise<string[]> {
+  const res = await fetch('api/networks');
+  const data = await parseJSON<{ items: string[] }>(res);
+  return data.items ?? [];
+}
+
 export interface ProvisionRequest {
   templateId: string;
   name?: string;

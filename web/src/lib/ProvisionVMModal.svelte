@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    fetchNetworks,
     provisionVM,
     UnauthorizedError,
     type VM,
@@ -18,10 +19,23 @@
   let { template, defaultNamespace, onClose, onProvisioned, onUnauthorized }: Props = $props();
 
   function generateDefaultName(templateId: string): string {
-    const rand = Math.floor(Math.random() * 0xffff)
-      .toString(16)
-      .padStart(4, '0');
-    return `${templateId}-${rand}`;
+    const distro = templateId.split('-')[0] || 'vm';
+    const adjectives = [
+      'sleepy', 'spicy', 'feral', 'soggy', 'turbo', 'cosmic',
+      'chaotic', 'grumpy', 'toasted', 'sneaky', 'dizzy', 'crispy',
+      'chonky', 'quantum', 'rogue', 'fluffy', 'glitchy', 'neon',
+      'caffeine', 'velvet',
+    ];
+    const nouns = [
+      'capybara', 'noodle', 'potato', 'waffle', 'raccoon', 'bagel',
+      'goose', 'penguin', 'muffin', 'narwhal', 'platypus', 'taco',
+      'otter', 'pickle', 'alpaca', 'toaster', 'ferret', 'kraken',
+      'hamster', 'goblin',
+    ];
+    const adj = adjectives[Math.floor(Math.random() * adjectives.length)];
+    const noun = nouns[Math.floor(Math.random() * nouns.length)];
+    const num = String(Math.floor(Math.random() * 100)).padStart(2, '0');
+    return `${distro}-${adj}-${noun}-${num}`;
   }
 
   let name = $state('');
@@ -31,6 +45,8 @@
   let disk = $state('');
   let networkType = $state<'masquerade' | 'bridge' | 'multus'>('masquerade');
   let networkName = $state('');
+  let availableNetworks = $state<string[]>([]);
+  let networksLoading = $state(false);
   let enableRootSSH = $state(false);
   let rootPassword = $state('');
   let provisioning = $state(false);
@@ -42,6 +58,22 @@
     cpu = String(template.cpu);
     memory = template.memory;
     disk = template.disk;
+
+    networksLoading = true;
+    (async () => {
+      try {
+        availableNetworks = await fetchNetworks();
+        if (availableNetworks.length > 0 && !networkName) {
+          networkName = availableNetworks[0];
+        }
+      } catch (err) {
+        if (err instanceof UnauthorizedError) {
+          onUnauthorized();
+        }
+      } finally {
+        networksLoading = false;
+      }
+    })();
   });
 
   let effectiveNamespace = $derived(namespace.trim() || 'default');
@@ -218,15 +250,27 @@
 
       {#if networkType === 'multus'}
         <label class="full-field">
-          <span>Multus Network Name</span>
-          <input
-            bind:value={networkName}
-            type="text"
-            class="mono"
-            placeholder="e.g. default/br0"
-            required
-            disabled={provisioning}
-          />
+          <span>Multus Network</span>
+          {#if networksLoading}
+            <select disabled>
+              <option>Loading networks...</option>
+            </select>
+          {:else if availableNetworks.length > 0}
+            <select bind:value={networkName} required disabled={provisioning}>
+              {#each availableNetworks as net}
+                <option value={net}>{net}</option>
+              {/each}
+            </select>
+          {:else}
+            <input
+              bind:value={networkName}
+              type="text"
+              class="mono"
+              placeholder="No Multus networks found (e.g. virt/macvlan-dhcp)"
+              required
+              disabled={provisioning}
+            />
+          {/if}
         </label>
       {/if}
 
@@ -510,8 +554,14 @@
     color: var(--muted);
   }
   .icon-btn {
-    padding: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
     line-height: 1;
+    flex-shrink: 0;
   }
   .icon-btn svg {
     width: 14px;

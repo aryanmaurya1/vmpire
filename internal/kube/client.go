@@ -3,7 +3,6 @@ package kube
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -38,6 +37,11 @@ var (
 		Group:    "kubevirt.io",
 		Version:  "v1",
 		Resource: "virtualmachineinstances",
+	}
+	nadGVR = schema.GroupVersionResource{
+		Group:    "k8s.cni.cncf.io",
+		Version:  "v1",
+		Resource: "network-attachment-definitions",
 	}
 )
 
@@ -128,6 +132,24 @@ type VMTemplate struct {
 	Disk        string `json:"disk"`
 	ImageURL    string `json:"imageUrl"`
 	Description string `json:"description"`
+}
+
+// ListNetworks returns available Multus NetworkAttachmentDefinitions formatted as "namespace/name".
+func (c *Client) ListNetworks(ctx context.Context) ([]string, error) {
+	list, err := c.Dynamic.Resource(nadGVR).Namespace("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list network-attachment-definitions: %w", err)
+	}
+
+	networks := make([]string, 0, len(list.Items))
+	for _, item := range list.Items {
+		networks = append(networks, item.GetNamespace()+"/"+item.GetName())
+	}
+	sort.Strings(networks)
+	return networks, nil
 }
 
 // VMTemplates returns the built-in Mini, Small, and Medium QCOW2 cloud-image templates.
@@ -248,9 +270,7 @@ func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest
 
 	vmName := strings.TrimSpace(req.Name)
 	if vmName == "" {
-		suffixBytes := make([]byte, 2)
-		_, _ = rand.Read(suffixBytes)
-		vmName = fmt.Sprintf("%s-%s", tpl.ID, hex.EncodeToString(suffixBytes))
+		vmName = generateFunnyVMName(tpl.ID)
 	}
 
 	cpuCores := tpl.CPU
@@ -408,6 +428,28 @@ func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest
 	return buildVM(*created, unstructured.Unstructured{}, false, map[string]string{
 		namespace + "/" + dvName: disk,
 	}), nil
+}
+
+func generateFunnyVMName(templateID string) string {
+	distro := strings.SplitN(templateID, "-", 2)[0]
+	adjectives := []string{
+		"sleepy", "spicy", "feral", "soggy", "turbo", "cosmic",
+		"chaotic", "grumpy", "toasted", "sneaky", "dizzy", "crispy",
+		"chonky", "quantum", "rogue", "fluffy", "glitchy", "neon",
+		"caffeine", "velvet",
+	}
+	nouns := []string{
+		"capybara", "noodle", "potato", "waffle", "raccoon", "bagel",
+		"goose", "penguin", "muffin", "narwhal", "platypus", "taco",
+		"otter", "pickle", "alpaca", "toaster", "ferret", "kraken",
+		"hamster", "goblin",
+	}
+	b := make([]byte, 3)
+	_, _ = rand.Read(b)
+	adj := adjectives[int(b[0])%len(adjectives)]
+	noun := nouns[int(b[1])%len(nouns)]
+	num := int(b[2]) % 100
+	return fmt.Sprintf("%s-%s-%s-%02d", distro, adj, noun, num)
 }
 
 func buildCloudInitUserData(vmName string, enableRootSSH bool, rootPassword string) string {

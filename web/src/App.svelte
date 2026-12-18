@@ -916,17 +916,24 @@
                 </div>
                 <span class={`size-badge ${tpl.size}`}>{tpl.size}</span>
               </div>
-              <div class="template-meta mono">
-                <span>{tpl.cpu} vCPU / {tpl.memory} / {tpl.disk}</span>
-                <span class="qcow-tag">QCOW2</span>
+              <div class="template-footer">
+                <div class="template-meta mono">
+                  <span>{tpl.cpu} vCPU / {tpl.memory} / {tpl.disk}</span>
+                  <span class="qcow-tag">QCOW2</span>
+                </div>
+                <button
+                  type="button"
+                  class="icon-btn provision-icon-btn"
+                  onclick={() => openProvisionModal(tpl)}
+                  aria-label={`Provision ${tpl.name} (${tpl.size})`}
+                  title="Provision VM"
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="12" y1="5" x2="12" y2="19" />
+                    <line x1="5" y1="12" x2="19" y2="12" />
+                  </svg>
+                </button>
               </div>
-              <button
-                type="button"
-                class="btn-primary provision-btn"
-                onclick={() => openProvisionModal(tpl)}
-              >
-                Provision
-              </button>
             </div>
           {/each}
         </div>
@@ -1086,13 +1093,15 @@
   }
   #theme-toggle,
   #refresh-btn {
-    padding: 6px 8px;
+    width: 30px;
+    height: 30px;
+    padding: 0;
   }
   #theme-toggle svg,
   #refresh-btn svg,
   .view-toggle svg {
-    width: 16px;
-    height: 16px;
+    width: 15px;
+    height: 15px;
     display: block;
   }
   .view-toggle {
@@ -1104,7 +1113,9 @@
   .view-toggle button {
     border: none;
     border-radius: 0;
-    padding: 6px 8px;
+    width: 30px;
+    height: 28px;
+    padding: 0;
   }
   .view-toggle button + button {
     border-left: 1px solid var(--border);
@@ -1330,8 +1341,14 @@
     gap: 5px;
   }
   .icon-btn {
-    padding: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
     line-height: 1;
+    flex-shrink: 0;
   }
   .icon-btn svg {
     width: 14px;
@@ -1339,7 +1356,9 @@
     display: block;
   }
   .copy-btn {
-    padding: 3px;
+    width: 22px;
+    height: 22px;
+    padding: 0;
     background: transparent;
     border-color: transparent;
     color: var(--muted);
@@ -1536,13 +1555,20 @@
     background: rgba(245, 158, 11, 0.14);
     color: var(--amber);
   }
-  .template-meta {
+  .template-footer {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    color: var(--muted);
+    gap: 10px;
     padding-top: 8px;
     border-top: 1px solid var(--border);
+  }
+  .template-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    color: var(--muted);
   }
   .qcow-tag {
     border: 1px solid var(--border);
@@ -1550,12 +1576,12 @@
     padding: 1px 6px;
     font-size: 11px;
   }
-  .provision-btn {
-    width: 100%;
-    padding: 7px 12px;
+  .provision-icon-btn {
+    background: var(--blue);
+    border-color: var(--blue);
+    color: #fff;
   }
-  .provision-btn:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
+  .provision-icon-btn:hover {
+    opacity: 0.9;
   }
 </style>

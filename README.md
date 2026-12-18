@@ -15,7 +15,7 @@ vmpire is a lightweight virtual machine manager with a Go API server and an embe
 - Embedded **noVNC** WebSocket console tab on the VM information page
 - VM actions: start, restart, shutdown, edit (`runStrategy`, vCPUs, memory, hostname, labels), and delete
 - **VM Protection** toggle (`vmpire.io/protected`) to prevent accidental edits or deletion (password-protected to unlock)
-- **Quick Provision Templates** (`Mini`, `Small`, `Medium` QCOW2 cloud images: Alpine 3.21, Debian 12, Ubuntu 24.04, AlmaLinux 9, Rocky Linux 9) with customizable name, namespace, vCPUs, memory, disk size, networking (Pod Masquerade, Pod Bridge, or Multus), and optional root SSH password setup
+- **Quick Provision Templates** (`Mini`, `Small`, `Medium` QCOW2 cloud images: Alpine 3.21, Debian 12, Ubuntu 24.04, AlmaLinux 9, Rocky Linux 9) with editable `<distroname>-<funny-name>` defaults, customizable vCPUs, memory, disk size, networking (Pod Masquerade, Pod Bridge, or Multus network dropdown), and optional root SSH password setup
 - Light/dark theme toggle
 - Works behind subpath reverse proxies (relative API/base paths)
 
@@ -95,6 +95,7 @@ All API routes except health/login/logout/me require an authenticated session.
 - `GET /api/vms/{namespace}/{name}/vnc` - WebSocket VNC console proxy
 - `POST /api/vms/{namespace}/{name}/{action}` - VM action (`start`, `stop`, `restart`)
 - `GET /api/templates` - list preset QCOW2 VM templates
+- `GET /api/networks` - list available Multus networks (`namespace/name`)
 - `POST /api/vms` - provision a new VM from a template
 
 ## Kubernetes Deployment

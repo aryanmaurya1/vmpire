@@ -424,8 +424,14 @@
     align-items: center;
   }
   .icon-btn {
-    padding: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
     line-height: 1;
+    flex-shrink: 0;
   }
   .icon-btn svg {
     width: 14px;
