@@ -35,6 +35,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vms/{namespace}/{name}", s.requireAuth(s.handleGetVM))
 	mux.HandleFunc("PATCH /api/vms/{namespace}/{name}", s.requireAuth(s.handleUpdateVM))
 	mux.HandleFunc("DELETE /api/vms/{namespace}/{name}", s.requireAuth(s.handleDeleteVM))
+	mux.HandleFunc("POST /api/vms/{namespace}/{name}/protect", s.requireAuth(s.handleProtectVM))
 	mux.HandleFunc("GET /api/vms/{namespace}/{name}/vnc", s.requireAuth(s.handleVMVNC))
 	mux.HandleFunc("POST /api/vms/{namespace}/{name}/{action}", s.requireAuth(s.handleVMAction))
 }
@@ -101,6 +102,10 @@ func (s *Server) handleDeleteVM(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if err := s.kube.DeleteVM(ctx, namespace, name); err != nil {
+		if errors.Is(err, kube.ErrInvalidVMUpdate) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		if apierrors.IsNotFound(err) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "virtual machine not found"})
 			return
@@ -110,6 +115,42 @@ func (s *Server) handleDeleteVM(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleProtectVM(w http.ResponseWriter, r *http.Request) {
+	namespace := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	var req struct {
+		Protected bool   `json:"protected"`
+		Password  string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	if !req.Protected && !s.checkCredentials(s.auth.Username, req.Password) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid password"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if err := s.kube.SetVMProtected(ctx, namespace, name, req.Protected); err != nil {
+		if apierrors.IsNotFound(err) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "virtual machine not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":    "ok",
+		"protected": req.Protected,
+	})
 }
 
 func (s *Server) handleGetVM(w http.ResponseWriter, r *http.Request) {

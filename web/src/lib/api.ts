@@ -8,6 +8,7 @@ export interface VM {
   cpu?: string;
   memory?: string;
   disk?: string;
+  protected?: boolean;
   createdAt: string;
 }
 
@@ -173,6 +174,8 @@ export interface ProvisionRequest {
   disk?: string;
   networkType?: 'masquerade' | 'bridge' | 'multus';
   networkName?: string;
+  enableRootSSH?: boolean;
+  rootPassword?: string;
 }
 
 export async function provisionVM(payload: ProvisionRequest): Promise<VM> {
@@ -188,6 +191,23 @@ export async function deleteVM(namespace: string, name: string): Promise<void> {
   const res = await fetch(`api/vms/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`, {
     method: 'DELETE',
   });
+  await parseJSON<{ status: string }>(res);
+}
+
+export async function setVMProtected(
+  namespace: string,
+  name: string,
+  isProtected: boolean,
+  password?: string
+): Promise<void> {
+  const res = await fetch(
+    `api/vms/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/protect`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ protected: isProtected, password }),
+    }
+  );
   await parseJSON<{ status: string }>(res);
 }
 

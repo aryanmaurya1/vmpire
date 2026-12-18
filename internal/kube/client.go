@@ -52,6 +52,7 @@ type VM struct {
 	CPU       string    `json:"cpu,omitempty"`
 	Memory    string    `json:"memory,omitempty"`
 	Disk      string    `json:"disk,omitempty"`
+	Protected bool      `json:"protected,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
@@ -220,8 +221,10 @@ type ProvisionRequest struct {
 	CPU         *int64 `json:"cpu,omitempty"`
 	Memory      string `json:"memory,omitempty"`
 	Disk        string `json:"disk,omitempty"`
-	NetworkType string `json:"networkType,omitempty"`
-	NetworkName string `json:"networkName,omitempty"`
+	NetworkType   string `json:"networkType,omitempty"`
+	NetworkName   string `json:"networkName,omitempty"`
+	EnableRootSSH bool   `json:"enableRootSSH,omitempty"`
+	RootPassword  string `json:"rootPassword,omitempty"`
 }
 
 // ProvisionFromTemplate creates a new VirtualMachine backed by a DataVolume QCOW2 image.
@@ -303,7 +306,7 @@ func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest
 	}
 
 	dvName := vmName + "-rootdisk"
-	cloudInit := fmt.Sprintf("#cloud-config\nhostname: %s\nssh_pwauth: true\nchpasswd:\n  list: |\n    root:vmpire\n  expire: false\n", vmName)
+	cloudInit := buildCloudInitUserData(vmName, req.EnableRootSSH, req.RootPassword)
 
 	vmObj := &unstructured.Unstructured{
 		Object: map[string]any{
@@ -407,9 +410,64 @@ func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest
 	}), nil
 }
 
+func buildCloudInitUserData(vmName string, enableRootSSH bool, rootPassword string) string {
+	if !enableRootSSH {
+		return fmt.Sprintf("#cloud-config\nhostname: %s\n", vmName)
+	}
+	pw := strings.TrimSpace(rootPassword)
+	if pw == "" {
+		pw = "vmpire"
+	}
+	return fmt.Sprintf(`#cloud-config
+hostname: %s
+disable_root: false
+ssh_pwauth: true
+chpasswd:
+  list: |
+    root:%s
+  expire: false
+runcmd:
+  - sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+  - sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+  - systemctl restart sshd || systemctl restart ssh || service sshd restart || service ssh restart || true
+`, vmName, pw)
+}
+
 // DeleteVM deletes a VirtualMachine (and its owned DataVolume/PVC).
 func (c *Client) DeleteVM(ctx context.Context, namespace, name string) error {
+	vmObj, err := c.Dynamic.Resource(vmGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if isVMProtected(*vmObj) {
+		return fmt.Errorf("%w: virtual machine is protected", ErrInvalidVMUpdate)
+	}
 	return c.Dynamic.Resource(vmGVR).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
+}
+
+// SetVMProtected toggles the vmpire.io/protected annotation on a VirtualMachine.
+func (c *Client) SetVMProtected(ctx context.Context, namespace, name string, protected bool) error {
+	vmObj, err := c.Dynamic.Resource(vmGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	ann := vmObj.GetAnnotations()
+	if ann == nil {
+		ann = make(map[string]string)
+	}
+	if protected {
+		ann["vmpire.io/protected"] = "true"
+	} else {
+		delete(ann, "vmpire.io/protected")
+	}
+	vmObj.SetAnnotations(ann)
+	_, err = c.Dynamic.Resource(vmGVR).Namespace(namespace).Update(ctx, vmObj, metav1.UpdateOptions{})
+	return err
+}
+
+func isVMProtected(vmObj unstructured.Unstructured) bool {
+	ann := vmObj.GetAnnotations()
+	return ann != nil && ann["vmpire.io/protected"] == "true"
 }
 
 // ErrInvalidVMUpdate indicates a client validation error when updating a VM.
@@ -613,6 +671,9 @@ func (c *Client) UpdateVM(ctx context.Context, namespace, name string, req VMUpd
 	if err != nil {
 		return VMDetail{}, err
 	}
+	if isVMProtected(*vmObj) {
+		return VMDetail{}, fmt.Errorf("%w: virtual machine is protected", ErrInvalidVMUpdate)
+	}
 
 	if (req.CPU != nil || req.Memory != nil) {
 		if it, ok, _ := unstructured.NestedString(vmObj.Object, "spec", "instancetype", "name"); ok && it != "" {
@@ -673,12 +734,30 @@ func (c *Client) UpdateVM(ctx context.Context, namespace, name string, req VMUpd
 
 func pvcSize(pvc corev1.PersistentVolumeClaim) string {
 	if qty, ok := pvc.Status.Capacity[corev1.ResourceStorage]; ok && !qty.IsZero() {
-		return qty.String()
+		return formatStorageQuantity(qty)
 	}
 	if qty, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok && !qty.IsZero() {
-		return qty.String()
+		return formatStorageQuantity(qty)
 	}
 	return ""
+}
+
+func formatStorageQuantity(qty resource.Quantity) string {
+	const (
+		gib = int64(1024 * 1024 * 1024)
+		mib = int64(1024 * 1024)
+	)
+	bytes := qty.Value()
+	if bytes >= gib {
+		if bytes%gib == 0 {
+			return fmt.Sprintf("%dGi", bytes/gib)
+		}
+		return fmt.Sprintf("%.1fGi", float64(bytes)/float64(gib))
+	}
+	if bytes >= mib {
+		return fmt.Sprintf("%dMi", bytes/mib)
+	}
+	return qty.String()
 }
 
 // VMAction executes a KubeVirt VirtualMachine power subresource ("start", "stop", or "restart").
@@ -742,6 +821,7 @@ func buildVM(vmObj, vmiObj unstructured.Unstructured, hasVMI bool, pvcSizeByKey 
 	vm := VM{
 		Name:      vmObj.GetName(),
 		Namespace: vmObj.GetNamespace(),
+		Protected: isVMProtected(vmObj),
 		CreatedAt: vmObj.GetCreationTimestamp().Time,
 	}
 

@@ -9,6 +9,7 @@
     login,
     logout,
     runVMAction,
+    setVMProtected,
     UnauthorizedError,
     type VM,
     type VMAction,
@@ -37,6 +38,10 @@
   let pendingActions = $state<Record<string, ConfirmAction>>({});
   let confirmTarget = $state<{ vm: VM; action: ConfirmAction } | null>(null);
   let editTarget = $state<VM | null>(null);
+  let unprotectTarget = $state<VM | null>(null);
+  let unprotectPassword = $state('');
+  let unprotectError = $state('');
+  let unprotecting = $state(false);
   let templates = $state<VMTemplate[]>([]);
   let provisionTemplate = $state<VMTemplate | null>(null);
   let provisionNotice = $state('');
@@ -198,11 +203,67 @@
   }
 
   function triggerAction(vm: VM, action: ConfirmAction) {
+    if (action === 'delete' && vm.protected) return;
     confirmTarget = { vm, action };
   }
 
   function openEdit(vm: VM) {
+    if (vm.protected) return;
     editTarget = vm;
+  }
+
+  async function toggleProtect(vm: VM) {
+    const key = vmKey(vm);
+    if (pendingActions[key]) return;
+    if (vm.protected) {
+      unprotectTarget = vm;
+      unprotectPassword = '';
+      unprotectError = '';
+      return;
+    }
+    error = '';
+    try {
+      await setVMProtected(vm.namespace, vm.name, true);
+      await loadVMs();
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        authenticatedUser = null;
+        allVMs = [];
+        templates = [];
+        selectedVMRef = null;
+        vmDetail = null;
+        stopPolling();
+        return;
+      }
+      error = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function confirmUnprotect(event: SubmitEvent) {
+    event.preventDefault();
+    if (!unprotectTarget) return;
+    unprotectError = '';
+    unprotecting = true;
+    try {
+      await setVMProtected(unprotectTarget.namespace, unprotectTarget.name, false, unprotectPassword);
+      unprotectTarget = null;
+      unprotectPassword = '';
+      await loadVMs();
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        authenticatedUser = null;
+        allVMs = [];
+        templates = [];
+        selectedVMRef = null;
+        vmDetail = null;
+        unprotectTarget = null;
+        stopPolling();
+        return;
+      }
+      unprotectError = err instanceof Error ? err.message : String(err);
+    } finally {
+      unprotecting = false;
+    }
   }
 
   async function handleVMSaved(updated: VMDetail) {
@@ -342,6 +403,7 @@
     vmDetail = null;
     editTarget = null;
     provisionTemplate = null;
+    unprotectTarget = null;
     loginPassword = '';
   }
 
@@ -351,6 +413,7 @@
       editTarget = null;
       provisionTemplate = null;
       confirmTarget = null;
+      unprotectTarget = null;
       const parsed = parseVMHash();
       if (parsed) {
         selectedVMRef = parsed;
@@ -426,17 +489,42 @@
   {/if}
 {/snippet}
 
+{#snippet protectButton(vm: VM)}
+  <button
+    type="button"
+    class="icon-btn protect-btn"
+    class:active={Boolean(vm.protected)}
+    onclick={(e) => {
+      e.stopPropagation();
+      toggleProtect(vm);
+    }}
+    aria-label={vm.protected ? 'Unprotect VM' : 'Protect VM'}
+    title={vm.protected ? 'Protected — click to unprotect' : 'Protect VM (prevent edit/delete)'}
+  >
+    {#if vm.protected}
+      <svg viewBox="0 0 24 24" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+        <polyline points="9 12 11 14 15 10" fill="none" />
+      </svg>
+    {:else}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+      </svg>
+    {/if}
+  </button>
+{/snippet}
+
 {#snippet actionButtons(vm: VM, busy?: ConfirmAction)}
   <button
     type="button"
     class="icon-btn"
-    disabled={Boolean(busy)}
+    disabled={Boolean(busy) || Boolean(vm.protected)}
     onclick={(e) => {
       e.stopPropagation();
       openEdit(vm);
     }}
     aria-label="Edit VM"
-    title="Edit"
+    title={vm.protected ? 'VM is protected — unprotect to edit' : 'Edit'}
   >
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M12 20h9" />
@@ -497,13 +585,13 @@
   <button
     type="button"
     class="icon-btn danger"
-    disabled={Boolean(busy)}
+    disabled={Boolean(busy) || Boolean(vm.protected)}
     onclick={(e) => {
       e.stopPropagation();
       triggerAction(vm, 'delete');
     }}
     aria-label={busy === 'delete' ? 'Deleting VM' : 'Delete VM'}
-    title={busy === 'delete' ? 'Deleting...' : 'Delete'}
+    title={vm.protected ? 'VM is protected — unprotect to delete' : busy === 'delete' ? 'Deleting...' : 'Delete'}
   >
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <polyline points="3 6 5 6 21 6" />
@@ -686,7 +774,12 @@
                 onclick={() => openVM(vm)}
                 onkeydown={(e) => handleCardKeydown(e, vm)}
               >
-                <td><strong>{vm.name}</strong></td>
+                <td>
+                  <div class="name-with-protect">
+                    {@render protectButton(vm)}
+                    <strong>{vm.name}</strong>
+                  </div>
+                </td>
                 <td class="mono">{vm.namespace}</td>
                 <td><span class={`badge ${statusClass(vm.status)}`}>{vm.status}</span></td>
                 <td>{vm.ready ? 'True' : 'False'}</td>
@@ -719,9 +812,12 @@
             onkeydown={(e) => handleCardKeydown(e, vm)}
           >
             <div class="vm-card-head">
-              <div>
-                <div class="vm-name">{vm.name}</div>
-                <div class="vm-ns mono">{vm.namespace}</div>
+              <div class="vm-card-title">
+                {@render protectButton(vm)}
+                <div>
+                  <div class="vm-name">{vm.name}</div>
+                  <div class="vm-ns mono">{vm.namespace}</div>
+                </div>
               </div>
               <span class={`badge ${statusClass(vm.status)}`}>{vm.status}</span>
             </div>
@@ -841,11 +937,54 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === 'Escape' && confirmTarget) {
-      confirmTarget = null;
+    if (e.key === 'Escape') {
+      if (unprotectTarget && !unprotecting) {
+        unprotectTarget = null;
+      } else if (confirmTarget) {
+        confirmTarget = null;
+      }
     }
   }}
 />
+
+{#if unprotectTarget}
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget && !unprotecting) unprotectTarget = null;
+    }}
+  >
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="unprotect-title">
+      <form class="unprotect-form" onsubmit={confirmUnprotect}>
+        <h2 id="unprotect-title">Unprotect VM</h2>
+        <p>
+          Enter your password to disable protection on
+          <strong class="mono">{unprotectTarget.namespace}/{unprotectTarget.name}</strong>.
+        </p>
+        {#if unprotectError}
+          <div class="auth-error">{unprotectError}</div>
+        {/if}
+        <label class="modal-field">
+          <span>Password</span>
+          <input
+            bind:value={unprotectPassword}
+            type="password"
+            autocomplete="current-password"
+            required
+            disabled={unprotecting}
+          />
+        </label>
+        <div class="modal-actions">
+          <button type="button" onclick={() => (unprotectTarget = null)} disabled={unprotecting}>Cancel</button>
+          <button type="submit" class="btn-primary" disabled={unprotecting}>
+            {unprotecting ? 'Verifying...' : 'Unprotect'}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
 
 {#if provisionTemplate}
   <ProvisionVMModal
@@ -1129,6 +1268,21 @@
     align-items: flex-start;
     gap: 10px;
   }
+  .vm-card-title,
+  .name-with-protect {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .protect-btn {
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  .protect-btn.active {
+    color: var(--amber);
+    border-color: rgba(245, 158, 11, 0.45);
+    background: rgba(245, 158, 11, 0.12);
+  }
   .vm-name {
     font-weight: 600;
     font-size: 15px;
@@ -1249,6 +1403,18 @@
   }
   .modal p strong {
     color: var(--text);
+  }
+  .modal-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .unprotect-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
   }
   .modal-actions {
     display: flex;

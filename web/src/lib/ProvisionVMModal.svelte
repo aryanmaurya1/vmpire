@@ -31,6 +31,8 @@
   let disk = $state('');
   let networkType = $state<'masquerade' | 'bridge' | 'multus'>('masquerade');
   let networkName = $state('');
+  let enableRootSSH = $state(false);
+  let rootPassword = $state('');
   let provisioning = $state(false);
   let error = $state('');
 
@@ -85,6 +87,8 @@
         disk: disk.trim(),
         networkType,
         networkName: networkType === 'multus' ? networkName.trim() : undefined,
+        enableRootSSH,
+        rootPassword: enableRootSSH && rootPassword.trim() ? rootPassword.trim() : undefined,
       });
       onProvisioned(created);
     } catch (err) {
@@ -226,6 +230,29 @@
         </label>
       {/if}
 
+      <div class="ssh-box">
+        <label class="toggle-row">
+          <input
+            bind:checked={enableRootSSH}
+            type="checkbox"
+            disabled={provisioning}
+          />
+          <span>Enable root SSH with password</span>
+        </label>
+        {#if enableRootSSH}
+          <label class="full-field">
+            <span>Root Password</span>
+            <input
+              bind:value={rootPassword}
+              type="password"
+              autocomplete="new-password"
+              placeholder="Leave blank for default (vmpire)"
+              disabled={provisioning}
+            />
+          </label>
+        {/if}
+      </div>
+
       <div class="cr-summary">
         <div class="cr-header">
           <span class="cr-title">Resources to be created</span>
@@ -280,7 +307,11 @@
       </div>
 
       <div class="prov-note">
-        Default cloud-init credentials: <span class="mono">root / vmpire</span>
+        {#if enableRootSSH}
+          Root SSH login will be enabled via cloud-init (username: <span class="mono">root</span>, password: <span class="mono">{rootPassword.trim() || 'vmpire'}</span>).
+        {:else}
+          Root SSH password login is disabled.
+        {/if}
       </div>
 
       <div class="modal-actions">
@@ -382,6 +413,31 @@
   .prov-note {
     color: var(--muted);
     font-size: 12px;
+  }
+  .ssh-box {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--text);
+    cursor: pointer;
+    user-select: none;
+  }
+  .toggle-row input[type='checkbox'] {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    accent-color: var(--blue);
+    cursor: pointer;
   }
   .cr-summary {
     background: var(--bg);

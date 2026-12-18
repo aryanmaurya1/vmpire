@@ -10,9 +10,12 @@ vmpire is a lightweight virtual machine manager with a Go API server and an embe
 
 - Single-binary deployment (frontend assets embedded in the Go binary)
 - Session-based login with signed `HttpOnly` cookies
-- VM list with table and grid views
-- VM actions: start, restart, shutdown
-- Runtime details: status, node, IP addresses, CPU, memory, disk
+- VM list with table and grid views, search, and namespace filtering
+- VM information page (overview, compute sizing, network interfaces, storage/disks, conditions, labels, and default cloud-init login)
+- Embedded **noVNC** WebSocket console tab on the VM information page
+- VM actions: start, restart, shutdown, edit (`runStrategy`, vCPUs, memory, hostname, labels), and delete
+- **VM Protection** toggle (`vmpire.io/protected`) to prevent accidental edits or deletion (password-protected to unlock)
+- **Quick Provision Templates** (`Mini`, `Small`, `Medium` QCOW2 cloud images: Alpine 3.21, Debian 12, Ubuntu 24.04, AlmaLinux 9, Rocky Linux 9) with customizable name, namespace, vCPUs, memory, disk size, networking (Pod Masquerade, Pod Bridge, or Multus), and optional root SSH password setup
 - Light/dark theme toggle
 - Works behind subpath reverse proxies (relative API/base paths)
 
@@ -85,7 +88,34 @@ All API routes except health/login/logout/me require an authenticated session.
 - `POST /api/auth/logout` - logout
 - `GET /api/auth/me` - current session
 - `GET /api/vms?namespace=<optional>` - list VMs
+- `GET /api/vms/{namespace}/{name}` - get detailed VM info
+- `PATCH /api/vms/{namespace}/{name}` - update VM configuration (`runStrategy`, `cpu`, `memory`, `hostname`, `labels`)
+- `DELETE /api/vms/{namespace}/{name}` - delete VM
+- `POST /api/vms/{namespace}/{name}/protect` - enable/disable VM protection (disabling requires password)
+- `GET /api/vms/{namespace}/{name}/vnc` - WebSocket VNC console proxy
 - `POST /api/vms/{namespace}/{name}/{action}` - VM action (`start`, `stop`, `restart`)
+- `GET /api/templates` - list preset QCOW2 VM templates
+- `POST /api/vms` - provision a new VM from a template
+
+## Kubernetes Deployment
+
+Build and push the container image using the multi-stage [Dockerfile](Dockerfile):
+
+```bash
+docker build -t aryanmaurya1/vmpire:latest .
+docker push aryanmaurya1/vmpire:latest
+```
+
+Create the auth secret and apply [deploy/vmpire.yaml](deploy/vmpire.yaml):
+
+```bash
+kubectl create secret generic vmpire-auth -n kube-system \
+  --from-literal=VMPIRE_USERNAME=admin \
+  --from-literal=VMPIRE_PASSWORD=change-me \
+  --from-literal=VMPIRE_SESSION_SECRET="$(openssl rand -hex 32)"
+
+kubectl apply -f deploy/vmpire.yaml
+```
 
 ## Security Notes
 
@@ -99,10 +129,13 @@ All API routes except health/login/logout/me require an authenticated session.
 ```text
 .
 ├── main.go                  # Server entrypoint and embedded frontend
+├── Dockerfile               # Multi-stage container build
+├── deploy/
+│   └── vmpire.yaml          # Kubernetes RBAC, Deployment, Service, and Ingress
 ├── internal/
-│   ├── api/                 # HTTP handlers and auth
+│   ├── api/                 # HTTP handlers, auth, and VNC WebSocket proxy
 │   └── kube/                # Kubernetes/KubeVirt client logic
-└── web/                     # Svelte + Vite frontend
+└── web/                     # Svelte + Vite frontend (including noVNC console)
 ```
 
 ## License
