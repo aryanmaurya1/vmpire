@@ -2,8 +2,10 @@
   import { onMount } from 'svelte';
   import {
     fetchNetworks,
+    fetchStorageClasses,
     provisionVM,
     UnauthorizedError,
+    type StorageClassInfo,
     type VM,
     type VMTemplate,
   } from './api';
@@ -43,6 +45,9 @@
   let cpu = $state('');
   let memory = $state('');
   let disk = $state('');
+  let storageClass = $state('');
+  let availableStorageClasses = $state<StorageClassInfo[]>([]);
+  let storageClassesLoading = $state(false);
   let networkType = $state<'masquerade' | 'bridge' | 'multus'>('masquerade');
   let networkName = $state('');
   let availableNetworks = $state<string[]>([]);
@@ -74,10 +79,27 @@
         networksLoading = false;
       }
     })();
+
+    storageClassesLoading = true;
+    (async () => {
+      try {
+        availableStorageClasses = await fetchStorageClasses();
+      } catch (err) {
+        if (err instanceof UnauthorizedError) {
+          onUnauthorized();
+        }
+      } finally {
+        storageClassesLoading = false;
+      }
+    })();
   });
 
   let effectiveNamespace = $derived(namespace.trim() || 'default');
   let effectiveName = $derived(name.trim() || '<vm-name>');
+  let defaultStorageClass = $derived(availableStorageClasses.find((sc) => sc.isDefault));
+  let storageClassSummary = $derived(
+    storageClass.trim() || (defaultStorageClass ? `${defaultStorageClass.name} (default)` : 'cluster default')
+  );
   let networkSummary = $derived(
     networkType === 'multus'
       ? `Multus (${networkName.trim() || 'unspecified'})`
@@ -117,6 +139,7 @@
         cpu: parsedCPU,
         memory: memory.trim(),
         disk: disk.trim(),
+        storageClass: storageClass.trim() || undefined,
         networkType,
         networkName: networkType === 'multus' ? networkName.trim() : undefined,
         enableRootSSH,
@@ -239,6 +262,22 @@
         </label>
 
         <label>
+          <span>StorageClass</span>
+          <select bind:value={storageClass} disabled={provisioning || storageClassesLoading}>
+            {#if storageClassesLoading}
+              <option value="">Loading storage classes...</option>
+            {:else}
+              <option value="">
+                Cluster default{defaultStorageClass ? ` (${defaultStorageClass.name})` : ''}
+              </option>
+              {#each availableStorageClasses as sc}
+                <option value={sc.name}>{sc.name}{sc.isDefault ? ' (default)' : ''}</option>
+              {/each}
+            {/if}
+          </select>
+        </label>
+
+        <label>
           <span>Networking</span>
           <select bind:value={networkType} disabled={provisioning}>
             <option value="masquerade">Pod Network (Masquerade)</option>
@@ -322,6 +361,7 @@
             </div>
             <div class="cr-chips">
               <span class="cr-chip mono">{disk || template.disk}</span>
+              <span class="cr-chip mono">{storageClassSummary}</span>
               <span class="cr-chip">QCOW2 HTTP Import</span>
             </div>
           </div>
@@ -333,6 +373,7 @@
             </div>
             <div class="cr-chips">
               <span class="cr-chip mono">{disk || template.disk}</span>
+              <span class="cr-chip mono">{storageClassSummary}</span>
               <span class="cr-chip mono">ReadWriteOnce</span>
             </div>
           </div>

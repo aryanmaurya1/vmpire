@@ -134,6 +134,37 @@ type VMTemplate struct {
 	Description string `json:"description"`
 }
 
+// StorageClassInfo describes an available Kubernetes StorageClass.
+type StorageClassInfo struct {
+	Name      string `json:"name"`
+	IsDefault bool   `json:"isDefault,omitempty"`
+}
+
+// ListStorageClasses returns available Kubernetes StorageClasses sorted by name.
+func (c *Client) ListStorageClasses(ctx context.Context) ([]StorageClassInfo, error) {
+	list, err := c.Typed.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list storageclasses: %w", err)
+	}
+
+	classes := make([]StorageClassInfo, 0, len(list.Items))
+	for _, sc := range list.Items {
+		isDefault := sc.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" ||
+			sc.Annotations["storageclass.beta.kubernetes.io/is-default-class"] == "true"
+		classes = append(classes, StorageClassInfo{
+			Name:      sc.Name,
+			IsDefault: isDefault,
+		})
+	}
+	sort.Slice(classes, func(i, j int) bool {
+		return classes[i].Name < classes[j].Name
+	})
+	return classes, nil
+}
+
 // ListNetworks returns available Multus NetworkAttachmentDefinitions formatted as "namespace/name".
 func (c *Client) ListNetworks(ctx context.Context) ([]string, error) {
 	list, err := c.Dynamic.Resource(nadGVR).Namespace("").List(ctx, metav1.ListOptions{})
@@ -237,12 +268,13 @@ func VMTemplates() []VMTemplate {
 
 // ProvisionRequest defines customizable parameters when provisioning a VM from a template.
 type ProvisionRequest struct {
-	TemplateID  string `json:"templateId"`
-	Name        string `json:"name,omitempty"`
-	Namespace   string `json:"namespace,omitempty"`
-	CPU         *int64 `json:"cpu,omitempty"`
-	Memory      string `json:"memory,omitempty"`
-	Disk        string `json:"disk,omitempty"`
+	TemplateID    string `json:"templateId"`
+	Name          string `json:"name,omitempty"`
+	Namespace     string `json:"namespace,omitempty"`
+	CPU           *int64 `json:"cpu,omitempty"`
+	Memory        string `json:"memory,omitempty"`
+	Disk          string `json:"disk,omitempty"`
+	StorageClass  string `json:"storageClass,omitempty"`
 	NetworkType   string `json:"networkType,omitempty"`
 	NetworkName   string `json:"networkName,omitempty"`
 	EnableRootSSH bool   `json:"enableRootSSH,omitempty"`
@@ -329,6 +361,18 @@ func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest
 	dvName := vmName + "-rootdisk"
 	cloudInit := buildCloudInitUserData(vmName, req.EnableRootSSH, req.RootPassword)
 
+	storageSpec := map[string]any{
+		"accessModes": []any{"ReadWriteOnce"},
+		"resources": map[string]any{
+			"requests": map[string]any{
+				"storage": disk,
+			},
+		},
+	}
+	if sc := strings.TrimSpace(req.StorageClass); sc != "" {
+		storageSpec["storageClassName"] = sc
+	}
+
 	vmObj := &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "kubevirt.io/v1",
@@ -354,14 +398,7 @@ func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest
 									"url": tpl.ImageURL,
 								},
 							},
-							"storage": map[string]any{
-								"accessModes": []any{"ReadWriteOnce"},
-								"resources": map[string]any{
-									"requests": map[string]any{
-										"storage": disk,
-									},
-								},
-							},
+							"storage": storageSpec,
 						},
 					},
 				},

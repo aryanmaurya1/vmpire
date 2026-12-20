@@ -32,6 +32,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/vms", s.requireAuth(s.handleListVMs))
 	mux.HandleFunc("GET /api/templates", s.requireAuth(s.handleListTemplates))
 	mux.HandleFunc("GET /api/networks", s.requireAuth(s.handleListNetworks))
+	mux.HandleFunc("GET /api/storageclasses", s.requireAuth(s.handleListStorageClasses))
 	mux.HandleFunc("POST /api/vms", s.requireAuth(s.handleProvisionVM))
 	mux.HandleFunc("GET /api/vms/{namespace}/{name}", s.requireAuth(s.handleGetVM))
 	mux.HandleFunc("PATCH /api/vms/{namespace}/{name}", s.requireAuth(s.handleUpdateVM))
@@ -87,6 +88,24 @@ func (s *Server) handleListNetworks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items": networks,
 		"count": len(networks),
+	})
+}
+
+func (s *Server) handleListStorageClasses(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	storageClasses, err := s.kube.ListStorageClasses(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": err.Error(),
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": storageClasses,
+		"count": len(storageClasses),
 	})
 }
 

@@ -165,9 +165,20 @@ export async function fetchTemplates(): Promise<VMTemplate[]> {
   return data.items ?? [];
 }
 
+export interface StorageClassInfo {
+  name: string;
+  isDefault?: boolean;
+}
+
 export async function fetchNetworks(): Promise<string[]> {
   const res = await fetch('api/networks');
   const data = await parseJSON<{ items: string[] }>(res);
+  return data.items ?? [];
+}
+
+export async function fetchStorageClasses(): Promise<StorageClassInfo[]> {
+  const res = await fetch('api/storageclasses');
+  const data = await parseJSON<{ items: StorageClassInfo[] }>(res);
   return data.items ?? [];
 }
 
@@ -178,6 +189,7 @@ export interface ProvisionRequest {
   cpu?: number;
   memory?: string;
   disk?: string;
+  storageClass?: string;
   networkType?: 'masquerade' | 'bridge' | 'multus';
   networkName?: string;
   enableRootSSH?: boolean;
