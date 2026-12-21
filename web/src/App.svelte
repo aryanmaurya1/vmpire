@@ -455,9 +455,10 @@
 </script>
 
 {#snippet ipList(vm: VM)}
-  {#if vm.ips?.length}
+  {@const ipv4s = (vm.ips ?? []).filter((ip) => !ip.includes(':'))}
+  {#if ipv4s.length}
     <div class="ip-list">
-      {#each vm.ips as ip}
+      {#each ipv4s as ip}
         {@const key = `${vmKey(vm)}:${ip}`}
         <span class="ip-item mono">
           <span>{ip}</span>

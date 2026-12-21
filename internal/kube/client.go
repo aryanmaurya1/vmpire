@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -1089,6 +1090,12 @@ func extractMemory(domain map[string]any) string {
 	return ""
 }
 
+func isIPv4(raw string) bool {
+	addr := strings.SplitN(strings.TrimSpace(raw), "/", 2)[0]
+	parsed := net.ParseIP(addr)
+	return parsed != nil && parsed.To4() != nil
+}
+
 func extractIPs(vmiObj unstructured.Unstructured) []string {
 	ifaces, ok, _ := unstructured.NestedSlice(vmiObj.Object, "status", "interfaces")
 	if !ok {
@@ -1097,18 +1104,29 @@ func extractIPs(vmiObj unstructured.Unstructured) []string {
 
 	var ips []string
 	seen := make(map[string]struct{})
+	addIP := func(ip string) {
+		if ip == "" || !isIPv4(ip) {
+			return
+		}
+		if _, exists := seen[ip]; !exists {
+			seen[ip] = struct{}{}
+			ips = append(ips, ip)
+		}
+	}
 	for _, raw := range ifaces {
 		iface, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
-		ip, _ := iface["ipAddress"].(string)
-		if ip == "" {
-			continue
+		if rawIPs, ok := iface["ipAddresses"].([]any); ok {
+			for _, rip := range rawIPs {
+				if s, ok := rip.(string); ok {
+					addIP(s)
+				}
+			}
 		}
-		if _, exists := seen[ip]; !exists {
-			seen[ip] = struct{}{}
-			ips = append(ips, ip)
+		if ip, _ := iface["ipAddress"].(string); ip != "" {
+			addIP(ip)
 		}
 	}
 	return ips
@@ -1267,17 +1285,25 @@ func extractInterfaces(vmObj, vmiObj unstructured.Unstructured, hasVMI bool) []V
 					continue
 				}
 				var ips []string
+				seenIP := make(map[string]struct{})
+				addIfaceIP := func(ip string) {
+					if ip == "" {
+						return
+					}
+					if _, exists := seenIP[ip]; !exists {
+						seenIP[ip] = struct{}{}
+						ips = append(ips, ip)
+					}
+				}
 				if rawIPs, ok := si["ipAddresses"].([]any); ok {
 					for _, rip := range rawIPs {
-						if s, ok := rip.(string); ok && s != "" {
-							ips = append(ips, s)
+						if s, ok := rip.(string); ok {
+							addIfaceIP(s)
 						}
 					}
 				}
-				if len(ips) == 0 {
-					if ip, _ := si["ipAddress"].(string); ip != "" {
-						ips = append(ips, ip)
-					}
+				if ip, _ := si["ipAddress"].(string); ip != "" {
+					addIfaceIP(ip)
 				}
 				mac, _ := si["mac"].(string)
 				ifName, _ := si["interfaceName"].(string)
