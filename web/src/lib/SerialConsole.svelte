@@ -5,9 +5,17 @@
     namespace: string;
     name: string;
     running: boolean;
+    canStart?: boolean;
+    onRequestStart?: () => void;
   }
 
-  let { namespace, name, running }: Props = $props();
+  let {
+    namespace,
+    name,
+    running,
+    canStart = false,
+    onRequestStart,
+  }: Props = $props();
 
   const MAX_LINES = 2000;
 
@@ -20,7 +28,6 @@
   let mounted = false;
   let connectedKey = '';
 
-  // Terminal line & cursor model supporting carriage returns, backspaces, and common ANSI CSI sequences.
   let lines = $state<string[]>(['']);
   let cursorRow = $state(0);
   let cursorCol = $state(0);
@@ -83,7 +90,6 @@
         }
         const next = data[i + 1];
 
-        // CSI sequence: ESC [ ... finalByte
         if (next === '[') {
           let j = i + 2;
           while (j < data.length && data.charCodeAt(j) >= 0x20 && data.charCodeAt(j) <= 0x3f) {
@@ -99,7 +105,6 @@
 
           switch (cmd) {
             case 'K': {
-              // Erase in line
               const mode = params[0] || 0;
               const cur = buf[row] ?? '';
               if (mode === 0) {
@@ -112,7 +117,6 @@
               break;
             }
             case 'J': {
-              // Erase in display
               const mode = params[0] || 0;
               if (mode === 2 || mode === 3) {
                 buf.length = 0;
@@ -127,7 +131,6 @@
             }
             case 'H':
             case 'f': {
-              // Cursor position (1-based relative to visible viewport bottom)
               const viewportTop = Math.max(0, buf.length - 24);
               const targetRow = Math.max(1, params[0] || 1) - 1;
               const targetCol = Math.max(1, params[1] || 1) - 1;
@@ -154,14 +157,12 @@
               col = Math.max(0, (params[0] || 1) - 1);
               break;
             default:
-              // Ignore SGR ('m'), mode toggles ('h'/'l'), etc.
               break;
           }
           i = j + 1;
           continue;
         }
 
-        // OSC sequence: ESC ] ... (BEL or ESC \)
         if (next === ']') {
           let j = i + 2;
           let closed = false;
@@ -186,7 +187,6 @@
           continue;
         }
 
-        // Charset designation: ESC ( X or ESC ) X
         if (next === '(' || next === ')' || next === '*' || next === '+') {
           if (i + 2 >= data.length) {
             pendingEscape = data.slice(i);
@@ -197,7 +197,6 @@
         }
 
         if (next === 'c') {
-          // Full terminal reset
           buf.length = 0;
           buf.push('');
           row = 0;
@@ -235,8 +234,7 @@
     }
 
     const el = terminalEl;
-    const stickToBottom =
-      !el || el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    const stickToBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 48;
 
     lines = buf;
     cursorRow = row;
@@ -285,7 +283,7 @@
     if (!running) {
       cleanupSocket();
       connState = 'idle';
-      statusMessage = 'VM is not running. Start the VM to connect to the serial console.';
+      statusMessage = 'Instance is stopped';
       return;
     }
 
@@ -299,7 +297,7 @@
     }
     connectedKey = key;
     connState = 'connecting';
-    statusMessage = 'Connecting to serial console...';
+    statusMessage = 'Attaching to ttyS0...';
 
     let socket: WebSocket;
     try {
@@ -317,7 +315,7 @@
     socket.onopen = () => {
       if (ws !== socket) return;
       connState = 'connected';
-      statusMessage = 'Connected (press Enter to wake login prompt)';
+      statusMessage = 'Attached to ttyS0';
       terminalEl?.focus();
     };
 
@@ -355,14 +353,12 @@
   function handleKeydown(e: KeyboardEvent) {
     if (connState !== 'connected') return;
 
-    // Allow browser copy shortcut when text is selected.
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
       const sel = window.getSelection();
       if (sel && sel.toString().length > 0) {
         return;
       }
     }
-    // Allow browser paste shortcut to trigger onpaste handler.
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
       return;
     }
@@ -505,26 +501,32 @@
   let hasOutput = $derived(lines.length > 1 || (lines[0]?.length ?? 0) > 0);
 </script>
 
-<div class="serial-wrap" bind:this={containerEl}>
-  <div class="serial-toolbar">
-    <div class="serial-status">
-      <span class={`status-dot ${connState}`}></span>
-      <span>{statusMessage || 'Disconnected'}</span>
+<div class="serial-shell" bind:this={containerEl}>
+  <div class="serial-bar">
+    <div class="serial-left">
+      <span class={`conn-pill ${connState}`}>
+        <span class="conn-dot"></span>
+        <span>{statusMessage || 'Disconnected'}</span>
+      </span>
+      <span class="serial-target mono">{namespace}/{name} · ttyS0</span>
     </div>
+
     <div class="serial-controls">
       <button
         type="button"
+        class="btn-sm"
         disabled={connState !== 'connected'}
         onclick={() => {
           sendRaw('\r');
           terminalEl?.focus();
         }}
-        title="Send Enter key to wake serial prompt"
+        title="Send Enter key to wake serial login prompt"
       >
-        Send Enter
+        Wake (Enter)
       </button>
       <button
         type="button"
+        class="btn-sm"
         disabled={connState !== 'connected'}
         onclick={() => {
           sendRaw('\x03');
@@ -536,21 +538,24 @@
       </button>
       <button
         type="button"
+        class="btn-sm"
         disabled={!hasOutput}
         onclick={copyTranscript}
         title="Copy console output"
       >
-        {copied ? 'Copied!' : 'Copy'}
+        {copied ? 'Copied!' : 'Copy Log'}
       </button>
       <button
         type="button"
+        class="btn-sm"
         onclick={clearTerminal}
-        title="Clear terminal output"
+        title="Clear terminal buffer"
       >
         Clear
       </button>
       <button
         type="button"
+        class="btn-sm"
         disabled={!running}
         onclick={() => connect(true)}
         title="Reconnect serial console"
@@ -560,6 +565,7 @@
       {#if connState === 'connected'}
         <button
           type="button"
+          class="btn-sm"
           onclick={disconnect}
           title="Disconnect serial console"
         >
@@ -568,6 +574,7 @@
       {/if}
       <button
         type="button"
+        class="icon-btn sm"
         onclick={toggleFullscreen}
         aria-label="Toggle fullscreen"
         title="Fullscreen"
@@ -593,109 +600,166 @@
     onpaste={handlePaste}
   >
     {#if !running}
-      <div class="serial-placeholder">VM is stopped. Start the VM to open the serial console.</div>
+      <div class="serial-empty">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="4 17 10 11 4 5" />
+          <line x1="12" y1="19" x2="20" y2="19" />
+        </svg>
+        <p>Virtual machine is stopped. Start the instance to connect to serial port ttyS0.</p>
+        {#if canStart && onRequestStart}
+          <button type="button" class="btn-primary" onclick={onRequestStart}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="6 4 20 12 6 20 6 4" />
+            </svg>
+            <span>Start VM</span>
+          </button>
+        {/if}
+      </div>
     {:else}
       <pre class="serial-output">{#each lines as line, idx}{#if idx === cursorRow}{line.slice(0, cursorCol)}<span class="cursor-block">{line[cursorCol] || ' '}</span>{line.slice(cursorCol + 1)}{:else}{line}{/if}{'\n'}{/each}</pre>
       {#if connState === 'connected' && !hasOutput}
-        <div class="serial-hint">Connected to ttyS0 — press Enter or click "Send Enter" if the prompt is idle.</div>
+        <div class="serial-hint">Connected to ttyS0 — press Enter or click "Wake (Enter)" if the login prompt is idle.</div>
       {/if}
     {/if}
   </div>
 </div>
 
 <style>
-  .serial-wrap {
+  .serial-shell {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-sm);
     overflow: hidden;
     display: flex;
     flex-direction: column;
   }
-  .serial-toolbar {
+
+  .serial-bar {
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 12px;
-    padding: 10px 14px;
+    padding: 9px 14px;
     border-bottom: 1px solid var(--border);
+    background: var(--surface-subtle);
     flex-wrap: wrap;
   }
-  .serial-status {
+
+  .serial-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .conn-pill {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    font-size: 13px;
+    gap: 6px;
+    padding: 2px 9px;
+    border-radius: var(--radius-pill);
+    font-size: 12px;
+    font-weight: 500;
+    background: var(--muted-soft);
     color: var(--muted);
+    border: 1px solid var(--border);
   }
-  .status-dot {
-    width: 8px;
-    height: 8px;
+
+  .conn-dot {
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
-    background: var(--muted);
+    background: currentColor;
   }
-  .status-dot.connected {
-    background: var(--green);
+
+  .conn-pill.connected {
+    color: var(--green);
+    background: var(--green-soft);
+    border-color: var(--green-border);
   }
-  .status-dot.connecting {
-    background: var(--amber);
+
+  .conn-pill.connecting {
+    color: var(--amber);
+    background: var(--amber-soft);
+    border-color: var(--amber-border);
   }
-  .status-dot.error {
-    background: var(--red);
+
+  .conn-pill.error {
+    color: var(--red);
+    background: var(--red-soft);
+    border-color: var(--red-border);
   }
+
+  .serial-target {
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+
   .serial-controls {
     display: flex;
-    gap: 8px;
+    gap: 6px;
     align-items: center;
     flex-wrap: wrap;
   }
-  .serial-controls button:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
-  .serial-controls svg {
-    width: 14px;
-    height: 14px;
-    display: block;
-  }
+
   .serial-screen {
     width: 100%;
     min-height: 540px;
-    height: 65vh;
-    background: #000;
-    color: #e6e8ef;
-    padding: 14px 16px;
+    height: 66vh;
+    background: var(--terminal-bg);
+    color: var(--terminal-fg);
+    padding: 16px 18px;
     overflow-y: auto;
     overflow-x: auto;
     position: relative;
     outline: none;
     cursor: text;
   }
+
   .serial-screen:focus-visible {
     box-shadow: inset 0 0 0 2px var(--blue);
   }
+
   .serial-output {
     margin: 0;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: inherit;
     font-size: 13px;
-    line-height: 1.45;
+    line-height: 1.48;
     white-space: pre-wrap;
     word-break: break-all;
   }
+
   .cursor-block {
     background: var(--green);
-    color: #000;
+    color: var(--terminal-bg);
   }
-  .serial-placeholder {
-    color: var(--muted);
-    font-size: 14px;
-    padding: 24px;
-    text-align: center;
+
+  .serial-empty {
     height: 100%;
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 12px;
+    padding: 24px;
+    text-align: center;
+    color: var(--muted);
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   }
+
+  .serial-empty > svg {
+    width: 34px;
+    height: 34px;
+    opacity: 0.65;
+  }
+
+  .serial-empty p {
+    margin: 0;
+    max-width: 380px;
+    font-size: 13.5px;
+  }
+
   .serial-hint {
     color: var(--muted);
     font-size: 12px;

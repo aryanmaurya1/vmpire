@@ -9,6 +9,8 @@
     type VM,
     type VMDisk,
   } from './api';
+  import { isStoppedStatus } from './format';
+  import Modal from './Modal.svelte';
 
   interface Props {
     vm: VM;
@@ -33,7 +35,7 @@
   onMount(() => {
     name = `${vm.name}-clone`.slice(0, 63).replace(/-+$/, '');
     namespace = vm.namespace;
-    runStrategy = vm.status.toLowerCase() === 'stopped' ? 'Halted' : 'Always';
+    runStrategy = isStoppedStatus(vm.status) ? 'Halted' : 'Always';
 
     detailLoading = true;
     (async () => {
@@ -109,314 +111,206 @@
   }
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    if (e.key === 'Escape' && !cloning) {
-      onClose();
-    }
-  }}
-/>
-
-<div
-  class="modal-backdrop"
-  role="presentation"
-  onclick={(e) => {
-    if (e.target === e.currentTarget && !cloning) onClose();
-  }}
+<Modal
+  title="Clone Virtual Machine"
+  subtitle={`Source: ${vm.namespace}/${vm.name}`}
+  titleId="clone-vm-title"
+  size="md"
+  busy={cloning}
+  {onClose}
 >
-  <div class="modal clone-modal" role="dialog" aria-modal="true" aria-labelledby="clone-vm-title">
-    <div class="clone-header">
-      <div>
-        <h2 id="clone-vm-title">Clone Virtual Machine</h2>
-        <div class="clone-sub">
-          Source: <span class="mono">{vm.namespace}/{vm.name}</span>
-        </div>
-      </div>
-      <button
-        type="button"
-        class="icon-btn"
-        disabled={cloning}
-        onclick={onClose}
-        aria-label="Close clone dialog"
-        title="Close"
-      >
+  <form id="clone-vm-form" class="clone-form" onsubmit={handleSubmit}>
+    {#if error}
+      <div class="alert-banner error" role="alert">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <line x1="18" y1="6" x2="6" y2="18" />
-          <line x1="6" y1="6" x2="18" y2="18" />
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" y1="8" x2="12" y2="12" />
+          <line x1="12" y1="16" x2="12.01" y2="16" />
         </svg>
-      </button>
+        <span>{error}</span>
+      </div>
+    {/if}
+
+    {#if vm.status.toLowerCase() === 'running'}
+      <div class="alert-banner warn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" y1="8" x2="12" y2="12" />
+          <line x1="12" y1="16" x2="12.01" y2="16" />
+        </svg>
+        <span>
+          Source VM is currently running. Shutting down the source instance first is recommended for filesystem-consistent disk clones.
+        </span>
+      </div>
+    {/if}
+
+    <div class="field-grid">
+      <label class="field">
+        <span class="field-label">New VM Name</span>
+        <input
+          bind:value={name}
+          type="text"
+          class="mono"
+          required
+          disabled={cloning}
+        />
+      </label>
+
+      <label class="field">
+        <span class="field-label">Target Namespace</span>
+        <input
+          bind:value={namespace}
+          type="text"
+          class="mono"
+          required
+          disabled={cloning}
+        />
+      </label>
+
+      <label class="field">
+        <span class="field-label">Run Strategy</span>
+        <select bind:value={runStrategy} disabled={cloning}>
+          <option value="Always">Always (Start immediately)</option>
+          <option value="Halted">Halted (Keep stopped)</option>
+          <option value="RerunOnFailure">RerunOnFailure</option>
+          <option value="Manual">Manual</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span class="field-label">Target StorageClass</span>
+        <select bind:value={storageClass} disabled={cloning || storageClassesLoading}>
+          {#if storageClassesLoading}
+            <option value="">Loading storage classes...</option>
+          {:else}
+            <option value="">Same as source disk</option>
+            {#each availableStorageClasses as sc}
+              <option value={sc.name}>{sc.name}{sc.isDefault ? ' (default)' : ''}</option>
+            {/each}
+          {/if}
+        </select>
+      </label>
     </div>
 
-    <form class="clone-form" onsubmit={handleSubmit}>
-      {#if error}
-        <div class="clone-error">{error}</div>
-      {/if}
-
-      {#if vm.status.toLowerCase() === 'running'}
-        <div class="clone-warn">
-          Source VM is currently running. For filesystem-consistent disk clones, shutting down the source VM first is recommended.
-        </div>
-      {/if}
-
-      <div class="field-grid">
-        <label>
-          <span>New VM Name</span>
-          <input
-            bind:value={name}
-            type="text"
-            class="mono"
-            required
-            disabled={cloning}
-          />
-        </label>
-
-        <label>
-          <span>Target Namespace</span>
-          <input
-            bind:value={namespace}
-            type="text"
-            class="mono"
-            required
-            disabled={cloning}
-          />
-        </label>
-
-        <label>
-          <span>Run Strategy</span>
-          <select bind:value={runStrategy} disabled={cloning}>
-            <option value="Always">Always (Start immediately)</option>
-            <option value="Halted">Halted (Keep stopped)</option>
-            <option value="RerunOnFailure">RerunOnFailure</option>
-            <option value="Manual">Manual</option>
-          </select>
-        </label>
-
-        <label>
-          <span>Disk StorageClass</span>
-          <select bind:value={storageClass} disabled={cloning || storageClassesLoading}>
-            {#if storageClassesLoading}
-              <option value="">Loading storage classes...</option>
-            {:else}
-              <option value="">Same as source disk</option>
-              {#each availableStorageClasses as sc}
-                <option value={sc.name}>{sc.name}{sc.isDefault ? ' (default)' : ''}</option>
-              {/each}
-            {/if}
-          </select>
-        </label>
+    <div class="clone-blueprint">
+      <div class="bp-head">
+        <span>Cloned Blueprint</span>
+        <span class="mono">{1 + sourceDisks.length} object{sourceDisks.length === 0 ? '' : 's'}</span>
       </div>
 
-      <div class="clone-summary">
-        <div class="summary-head">
-          <span>Cloned Resources</span>
-          <span>{1 + sourceDisks.length} object{sourceDisks.length === 0 ? '' : 's'}</span>
+      <div class="bp-item">
+        <div class="bp-top">
+          <span class="bp-kind">Cloned Instance</span>
+          <span class="mono">{effectiveNamespace}/{effectiveName}</span>
         </div>
-
-        <div class="summary-item">
-          <div class="summary-top">
-            <span class="summary-kind">VirtualMachine</span>
-            <span class="mono">{effectiveNamespace}/{effectiveName}</span>
-          </div>
-          <div class="summary-chips">
-            {#if vm.cpu}<span class="chip mono">{vm.cpu}</span>{/if}
-            {#if vm.memory}<span class="chip mono">{vm.memory}</span>{/if}
-            <span class="chip">RunStrategy: {runStrategy}</span>
-            <span class="chip">Fresh MAC &amp; UUID</span>
-          </div>
+        <div class="bp-chips">
+          {#if vm.cpu}<span class="bp-chip mono">{vm.cpu}</span>{/if}
+          {#if vm.memory}<span class="bp-chip mono">{vm.memory}</span>{/if}
+          <span class="bp-chip">RunStrategy: {runStrategy}</span>
+          <span class="bp-chip">Fresh MAC &amp; UUID</span>
         </div>
+      </div>
 
-        {#if detailLoading}
-          <div class="summary-note">Inspecting source disks...</div>
-        {:else if sourceDisks.length > 0}
-          {#each sourceDisks as d}
-            <div class="summary-item">
-              <div class="summary-top">
-                <span class="summary-kind">Cloned Disk ({d.name})</span>
-                <span class="mono">{effectiveNamespace}/{effectiveName}-{d.name}</span>
-              </div>
-              <div class="summary-chips">
-                <span class="chip mono">From {vm.namespace}/{d.claimName}</span>
-                {#if d.size}<span class="chip mono">{d.size}</span>{/if}
-                <span class="chip mono">{storageClass || d.storageClass || 'default'}</span>
-              </div>
+      {#if detailLoading}
+        <div class="bp-note">Inspecting source disks...</div>
+      {:else if sourceDisks.length > 0}
+        {#each sourceDisks as d}
+          <div class="bp-item">
+            <div class="bp-top">
+              <span class="bp-kind">Cloned Volume ({d.name})</span>
+              <span class="mono">{effectiveNamespace}/{effectiveName}-{d.name}</span>
             </div>
-          {/each}
-        {:else}
-          <div class="summary-note">No persistent volume claims attached (ephemeral/container disks copied directly).</div>
-        {/if}
-      </div>
+            <div class="bp-chips">
+              <span class="bp-chip mono">From {vm.namespace}/{d.claimName}</span>
+              {#if d.size}<span class="bp-chip mono">{d.size}</span>{/if}
+              <span class="bp-chip mono">{storageClass || d.storageClass || 'default'}</span>
+            </div>
+          </div>
+        {/each}
+      {:else}
+        <div class="bp-note">No persistent volume claims attached (ephemeral/container disks copied directly).</div>
+      {/if}
+    </div>
+  </form>
 
-      <div class="modal-actions">
-        <button type="button" onclick={onClose} disabled={cloning}>Cancel</button>
-        <button type="submit" class="btn-primary" disabled={cloning}>
-          {cloning ? 'Cloning...' : 'Clone VM'}
-        </button>
-      </div>
-    </form>
-  </div>
-</div>
+  {#snippet footer()}
+    <button type="button" onclick={onClose} disabled={cloning}>Cancel</button>
+    <button type="submit" form="clone-vm-form" class="btn-primary" disabled={cloning}>
+      {cloning ? 'Cloning...' : 'Clone VM'}
+    </button>
+  {/snippet}
+</Modal>
 
 <style>
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.55);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 16px;
-    z-index: 60;
-  }
-  .clone-modal {
-    width: 100%;
-    max-width: 520px;
-    max-height: 90vh;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 20px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-  .clone-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 12px;
-  }
-  .clone-header h2 {
-    margin: 0;
-    font-size: 16px;
-    font-weight: 600;
-  }
-  .clone-sub {
-    color: var(--muted);
-    font-size: 12px;
-    margin-top: 2px;
-  }
   .clone-form {
     display: flex;
     flex-direction: column;
     gap: 14px;
   }
-  .clone-error {
-    color: var(--red);
-    background: rgba(239, 68, 68, 0.12);
-    border: 1px solid rgba(239, 68, 68, 0.3);
-    border-radius: 6px;
-    padding: 8px 10px;
-    font-size: 12px;
-  }
-  .clone-warn {
-    color: var(--amber);
-    background: rgba(245, 158, 11, 0.12);
-    border: 1px solid rgba(245, 158, 11, 0.3);
-    border-radius: 6px;
-    padding: 8px 10px;
-    font-size: 12px;
-  }
-  .field-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-    gap: 12px;
-  }
-  .field-grid label {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .clone-summary {
+
+  .clone-blueprint {
     background: var(--bg);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     padding: 12px;
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
-  .summary-head {
+
+  .bp-head {
     display: flex;
     justify-content: space-between;
     align-items: center;
     font-size: 11px;
     color: var(--muted);
     text-transform: uppercase;
-    letter-spacing: 0.4px;
-    font-weight: 600;
+    letter-spacing: 0.05em;
+    font-weight: 700;
   }
-  .summary-item {
+
+  .bp-item {
     background: var(--surface);
     border: 1px solid var(--border);
     border-left: 3px solid var(--blue);
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     padding: 8px 10px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
   }
-  .summary-top {
+
+  .bp-top {
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
   }
-  .summary-kind {
+
+  .bp-kind {
     color: var(--blue);
     font-weight: 600;
-    font-size: 12px;
+    font-size: 11.5px;
   }
-  .summary-chips {
+
+  .bp-chips {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 5px;
   }
-  .chip {
+
+  .bp-chip {
     background: var(--bg);
     border: 1px solid var(--border);
-    border-radius: 999px;
-    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    padding: 1px 8px;
     font-size: 11px;
     color: var(--muted);
   }
-  .summary-note {
+
+  .bp-note {
     font-size: 12px;
     color: var(--muted);
-  }
-  .icon-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
-    padding: 0;
-    line-height: 1;
-    flex-shrink: 0;
-  }
-  .icon-btn svg {
-    width: 14px;
-    height: 14px;
-    display: block;
-  }
-  .modal-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 4px;
-  }
-  .btn-primary {
-    background: var(--blue);
-    border-color: var(--blue);
-    color: #fff;
-    font-weight: 500;
-  }
-  .btn-primary:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
   }
 </style>

@@ -69,7 +69,7 @@ spec:
       serviceAccountName: vmpire
       containers:
         - name: vmpire
-          image: aryanmaurya1/vmpire:latest
+          image: aryanmaurya1/vmpire:v0.2.0
           imagePullPolicy: Always
           ports:
             - name: http
