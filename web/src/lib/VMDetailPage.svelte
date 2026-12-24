@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import type { VM, VMAction, VMDetail } from './api';
+  import SerialConsole from './SerialConsole.svelte';
   import VncConsole from './VncConsole.svelte';
 
   interface Props {
@@ -30,7 +31,7 @@
   }: Props = $props();
 
   let current = $derived(detail ?? vm);
-  let activeTab = $state<'info' | 'console'>('info');
+  let activeTab = $state<'info' | 'console' | 'serial'>('info');
   let prevVMKey = '';
 
   $effect(() => {
@@ -115,12 +116,27 @@
       class:active={activeTab === 'console'}
       onclick={() => (activeTab = 'console')}
     >
-      Console
+      VNC Console
+    </button>
+    <button
+      type="button"
+      role="tab"
+      aria-selected={activeTab === 'serial'}
+      class:active={activeTab === 'serial'}
+      onclick={() => (activeTab = 'serial')}
+    >
+      Serial Console
     </button>
   </div>
 
   {#if activeTab === 'console'}
     <VncConsole
+      namespace={current.namespace}
+      name={current.name}
+      running={current.status.toLowerCase() === 'running'}
+    />
+  {:else if activeTab === 'serial'}
+    <SerialConsole
       namespace={current.namespace}
       name={current.name}
       running={current.status.toLowerCase() === 'running'}

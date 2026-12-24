@@ -9,19 +9,31 @@
     type VM,
     type VMTemplate,
   } from './api';
+  import type { NewSavedTemplateInput } from './templates';
 
   interface Props {
     template: VMTemplate;
     defaultNamespace: string;
     onClose: () => void;
     onProvisioned: (vm: VM) => void;
+    onSaveTemplate?: (input: NewSavedTemplateInput) => void;
     onUnauthorized: () => void;
   }
 
-  let { template, defaultNamespace, onClose, onProvisioned, onUnauthorized }: Props = $props();
+  let {
+    template,
+    defaultNamespace,
+    onClose,
+    onProvisioned,
+    onSaveTemplate,
+    onUnauthorized,
+  }: Props = $props();
 
   function generateDefaultName(templateId: string): string {
-    const distro = templateId.split('-')[0] || 'vm';
+    const rawPrefix = (templateId.replace(/^custom-/, '').split('-')[0] || 'vm')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+    const distro = rawPrefix || 'vm';
     const adjectives = [
       'sleepy', 'spicy', 'feral', 'soggy', 'turbo', 'cosmic',
       'chaotic', 'grumpy', 'toasted', 'sneaky', 'dizzy', 'crispy',
@@ -42,6 +54,7 @@
 
   let name = $state('');
   let namespace = $state('default');
+  let imageUrl = $state('');
   let cpu = $state('');
   let memory = $state('');
   let disk = $state('');
@@ -54,15 +67,29 @@
   let networksLoading = $state(false);
   let enableRootSSH = $state(false);
   let rootPassword = $state('');
+
+  let saveAsTemplate = $state(false);
+  let savedTemplateName = $state('');
+  let savedTemplateOS = $state('');
+  let savedTemplateDesc = $state('');
+  let templateSavedNotice = $state('');
+
   let provisioning = $state(false);
   let error = $state('');
 
   onMount(() => {
     name = generateDefaultName(template.id);
     namespace = defaultNamespace || 'default';
+    imageUrl = template.imageUrl;
     cpu = String(template.cpu);
     memory = template.memory;
     disk = template.disk;
+
+    if (template.custom && template.id !== 'custom') {
+      savedTemplateName = template.name;
+      savedTemplateOS = template.os;
+      savedTemplateDesc = template.description;
+    }
 
     networksLoading = true;
     (async () => {
@@ -107,33 +134,97 @@
         ? 'Pod Network (Bridge)'
         : 'Pod Network (Masquerade)'
   );
+  let isImageModified = $derived(Boolean(template.imageUrl) && imageUrl.trim() !== template.imageUrl);
+
+  function isValidHttpUrl(raw: string): boolean {
+    try {
+      const parsed = new URL(raw.trim());
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.host);
+    } catch {
+      return false;
+    }
+  }
+
+  function validateCommonFields(): number | null {
+    if (!isValidHttpUrl(imageUrl)) {
+      error = 'A valid HTTP or HTTPS QCOW2/IMG URL is required.';
+      return null;
+    }
+    const parsedCPU = Number(cpu.trim());
+    if (!Number.isInteger(parsedCPU) || parsedCPU < 1 || parsedCPU > 256) {
+      error = 'vCPUs must be a whole number between 1 and 256.';
+      return null;
+    }
+    if (!memory.trim()) {
+      error = 'Memory is required (e.g. 1Gi, 4Gi).';
+      return null;
+    }
+    if (!disk.trim()) {
+      error = 'Disk size is required (e.g. 10Gi, 20Gi).';
+      return null;
+    }
+    return parsedCPU;
+  }
+
+  function handleSaveTemplateOnly() {
+    error = '';
+    templateSavedNotice = '';
+    const parsedCPU = validateCommonFields();
+    if (parsedCPU === null) return;
+
+    if (!savedTemplateName.trim()) {
+      error = 'Template name is required to save a template.';
+      return;
+    }
+
+    onSaveTemplate?.({
+      id: template.custom && template.id !== 'custom' ? template.id : undefined,
+      name: savedTemplateName.trim(),
+      os: savedTemplateOS.trim() || savedTemplateName.trim(),
+      cpu: parsedCPU,
+      memory: memory.trim(),
+      disk: disk.trim(),
+      imageUrl: imageUrl.trim(),
+      description: savedTemplateDesc.trim() || 'Saved custom cloud image template',
+    });
+    templateSavedNotice = `Saved template "${savedTemplateName.trim()}"`;
+  }
 
   async function handleSubmit(event: SubmitEvent) {
     event.preventDefault();
     error = '';
+    templateSavedNotice = '';
 
-    const parsedCPU = Number(cpu.trim());
-    if (!Number.isInteger(parsedCPU) || parsedCPU < 1 || parsedCPU > 256) {
-      error = 'vCPUs must be a whole number between 1 and 256.';
-      return;
-    }
-    if (!memory.trim()) {
-      error = 'Memory is required (e.g. 1Gi, 4Gi).';
-      return;
-    }
-    if (!disk.trim()) {
-      error = 'Disk size is required (e.g. 10Gi, 20Gi).';
-      return;
-    }
+    const parsedCPU = validateCommonFields();
+    if (parsedCPU === null) return;
+
     if (networkType === 'multus' && !networkName.trim()) {
       error = 'Multus network name is required.';
       return;
+    }
+    if (saveAsTemplate && !savedTemplateName.trim()) {
+      error = 'Enter a template name or uncheck "Save to Quick Provision Templates".';
+      return;
+    }
+
+    if (saveAsTemplate && onSaveTemplate) {
+      onSaveTemplate({
+        id: template.custom && template.id !== 'custom' ? template.id : undefined,
+        name: savedTemplateName.trim(),
+        os: savedTemplateOS.trim() || savedTemplateName.trim(),
+        cpu: parsedCPU,
+        memory: memory.trim(),
+        disk: disk.trim(),
+        imageUrl: imageUrl.trim(),
+        description: savedTemplateDesc.trim() || 'Saved custom cloud image template',
+      });
     }
 
     provisioning = true;
     try {
       const created = await provisionVM({
         templateId: template.id,
+        imageUrl: imageUrl.trim(),
         name: name.trim(),
         namespace: namespace.trim() || 'default',
         cpu: parsedCPU,
@@ -198,10 +289,33 @@
       {#if error}
         <div class="prov-error">{error}</div>
       {/if}
+      {#if templateSavedNotice}
+        <div class="prov-saved">{templateSavedNotice}</div>
+      {/if}
 
       <div class="image-box">
-        <span class="image-label">QCOW2 Image</span>
-        <span class="image-url mono">{template.imageUrl}</span>
+        <div class="image-label-row">
+          <label for="prov-image-url" class="image-label">QCOW2 / Raw Disk Image URL</label>
+          {#if isImageModified}
+            <button
+              type="button"
+              class="reset-url-btn"
+              disabled={provisioning}
+              onclick={() => (imageUrl = template.imageUrl)}
+            >
+              Reset to default
+            </button>
+          {/if}
+        </div>
+        <input
+          id="prov-image-url"
+          bind:value={imageUrl}
+          type="url"
+          class="mono"
+          placeholder="https://example.com/images/cloud-image.qcow2"
+          required
+          disabled={provisioning}
+        />
       </div>
 
       <div class="field-grid">
@@ -336,6 +450,64 @@
         {/if}
       </div>
 
+      {#if onSaveTemplate}
+        <div class="ssh-box">
+          <label class="toggle-row">
+            <input
+              bind:checked={saveAsTemplate}
+              type="checkbox"
+              disabled={provisioning}
+            />
+            <span>
+              {template.custom && template.id !== 'custom'
+                ? 'Update saved template preset'
+                : 'Save to Quick Provision Templates'}
+            </span>
+          </label>
+          {#if saveAsTemplate}
+            <div class="field-grid">
+              <label>
+                <span>Template Name</span>
+                <input
+                  bind:value={savedTemplateName}
+                  type="text"
+                  placeholder="e.g. Fedora 41 Cloud"
+                  disabled={provisioning}
+                />
+              </label>
+              <label>
+                <span>OS Label</span>
+                <input
+                  bind:value={savedTemplateOS}
+                  type="text"
+                  placeholder="e.g. Fedora 41"
+                  disabled={provisioning}
+                />
+              </label>
+            </div>
+            <label class="full-field">
+              <span>Description</span>
+              <input
+                bind:value={savedTemplateDesc}
+                type="text"
+                placeholder="Optional note for this saved template"
+                disabled={provisioning}
+              />
+            </label>
+            <div class="save-tpl-actions">
+              <button
+                type="button"
+                class="small-btn"
+                onclick={handleSaveTemplateOnly}
+                disabled={provisioning}
+              >
+                Save Template Now
+              </button>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
       <div class="cr-summary">
         <div class="cr-header">
           <span class="cr-title">Resources to be created</span>
@@ -362,7 +534,7 @@
             <div class="cr-chips">
               <span class="cr-chip mono">{disk || template.disk}</span>
               <span class="cr-chip mono">{storageClassSummary}</span>
-              <span class="cr-chip">QCOW2 HTTP Import</span>
+              <span class="cr-chip">HTTP Image Import</span>
             </div>
           </div>
 
@@ -422,7 +594,7 @@
   }
   .provision-modal {
     width: 100%;
-    max-width: 520px;
+    max-width: 540px;
     max-height: 90vh;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -463,14 +635,28 @@
     padding: 8px 10px;
     font-size: 12px;
   }
+  .prov-saved {
+    color: var(--green);
+    background: rgba(34, 197, 94, 0.12);
+    border: 1px solid rgba(34, 197, 94, 0.3);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
   .image-box {
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 6px;
-    padding: 8px 10px;
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 6px;
+  }
+  .image-label-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
   }
   .image-label {
     font-size: 11px;
@@ -478,9 +664,13 @@
     text-transform: uppercase;
     letter-spacing: 0.4px;
   }
-  .image-url {
-    word-break: break-all;
-    color: var(--text);
+  .reset-url-btn {
+    padding: 2px 8px;
+    font-size: 11px;
+  }
+  .image-box input {
+    background: var(--surface);
+    width: 100%;
   }
   .field-grid {
     display: grid;
@@ -507,6 +697,14 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+  .save-tpl-actions {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .small-btn {
+    padding: 5px 10px;
+    font-size: 12px;
   }
   .toggle-row {
     display: flex;

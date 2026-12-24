@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -267,9 +268,10 @@ func VMTemplates() []VMTemplate {
 	}
 }
 
-// ProvisionRequest defines customizable parameters when provisioning a VM from a template.
+// ProvisionRequest defines customizable parameters when provisioning a VM from a template or custom QCOW2/IMG URL.
 type ProvisionRequest struct {
 	TemplateID    string `json:"templateId"`
+	ImageURL      string `json:"imageUrl,omitempty"`
 	Name          string `json:"name,omitempty"`
 	Namespace     string `json:"namespace,omitempty"`
 	CPU           *int64 `json:"cpu,omitempty"`
@@ -282,7 +284,39 @@ type ProvisionRequest struct {
 	RootPassword  string `json:"rootPassword,omitempty"`
 }
 
-// ProvisionFromTemplate creates a new VirtualMachine backed by a DataVolume QCOW2 image.
+func validateImageURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: imageUrl is required", ErrInvalidVMUpdate)
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", fmt.Errorf("%w: imageUrl must be a valid http or https URL", ErrInvalidVMUpdate)
+	}
+	return trimmed, nil
+}
+
+func sanitizeLabelValue(raw, fallback string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+		if b.Len() >= 63 {
+			break
+		}
+	}
+	res := strings.Trim(b.String(), "-_.")
+	if res == "" {
+		return fallback
+	}
+	return res
+}
+
+// ProvisionFromTemplate creates a new VirtualMachine backed by a DataVolume QCOW2/IMG image.
 func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest) (VM, error) {
 	namespace := strings.TrimSpace(req.Namespace)
 	if namespace == "" {
@@ -297,8 +331,33 @@ func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest
 			break
 		}
 	}
+
+	customURL := strings.TrimSpace(req.ImageURL)
 	if tpl == nil {
-		return VM{}, fmt.Errorf("%w: unknown template %q", ErrInvalidVMUpdate, req.TemplateID)
+		if customURL == "" {
+			return VM{}, fmt.Errorf("%w: unknown template %q", ErrInvalidVMUpdate, req.TemplateID)
+		}
+		validatedURL, err := validateImageURL(customURL)
+		if err != nil {
+			return VM{}, err
+		}
+		tplID := sanitizeLabelValue(req.TemplateID, "custom")
+		tpl = &VMTemplate{
+			ID:       tplID,
+			Name:     "Custom Image",
+			OS:       "Custom",
+			Size:     "custom",
+			CPU:      1,
+			Memory:   "1Gi",
+			Disk:     "10Gi",
+			ImageURL: validatedURL,
+		}
+	} else if customURL != "" {
+		validatedURL, err := validateImageURL(customURL)
+		if err != nil {
+			return VM{}, err
+		}
+		tpl.ImageURL = validatedURL
 	}
 
 	vmName := strings.TrimSpace(req.Name)
@@ -382,8 +441,8 @@ func (c *Client) ProvisionFromTemplate(ctx context.Context, req ProvisionRequest
 				"name":      vmName,
 				"namespace": namespace,
 				"labels": map[string]any{
-					"vmpire.io/template": tpl.ID,
-					"vmpire.io/size":     tpl.Size,
+					"vmpire.io/template": sanitizeLabelValue(tpl.ID, "custom"),
+					"vmpire.io/size":     sanitizeLabelValue(tpl.Size, "custom"),
 				},
 			},
 			"spec": map[string]any{
@@ -522,6 +581,396 @@ runcmd:
 `, vmName, pw)
 }
 
+// CloneRequest defines parameters for cloning an existing VirtualMachine and its backing disks.
+type CloneRequest struct {
+	Name         string `json:"name"`
+	Namespace    string `json:"namespace,omitempty"`
+	RunStrategy  string `json:"runStrategy,omitempty"`
+	StorageClass string `json:"storageClass,omitempty"`
+}
+
+func sanitizeK8sName(raw string) string {
+	var b strings.Builder
+	lastHyphen := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastHyphen = false
+		} else if !lastHyphen && b.Len() > 0 {
+			b.WriteByte('-')
+			lastHyphen = true
+		}
+		if b.Len() >= 63 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func (c *Client) supportsCDIDataVolumes() bool {
+	_, err := c.Typed.Discovery().ServerResourcesForGroupVersion("cdi.kubevirt.io/v1beta1")
+	return err == nil
+}
+
+// CloneVM clones an existing VirtualMachine's specification and backing PVC/DataVolume disks into a new VirtualMachine.
+func (c *Client) CloneVM(ctx context.Context, srcNamespace, srcName string, req CloneRequest) (VM, error) {
+	srcVM, err := c.Dynamic.Resource(vmGVR).Namespace(srcNamespace).Get(ctx, srcName, metav1.GetOptions{})
+	if err != nil {
+		return VM{}, err
+	}
+
+	targetNamespace := strings.TrimSpace(req.Namespace)
+	if targetNamespace == "" {
+		targetNamespace = srcNamespace
+	}
+
+	targetName := sanitizeK8sName(req.Name)
+	if targetName == "" {
+		return VM{}, fmt.Errorf("%w: clone VM name is required", ErrInvalidVMUpdate)
+	}
+	if targetNamespace == srcNamespace && targetName == srcName {
+		return VM{}, fmt.Errorf("%w: clone name must differ from source VM", ErrInvalidVMUpdate)
+	}
+
+	if _, err := c.Dynamic.Resource(vmGVR).Namespace(targetNamespace).Get(ctx, targetName, metav1.GetOptions{}); err == nil {
+		return VM{}, fmt.Errorf("%w: virtual machine %s/%s already exists", ErrInvalidVMUpdate, targetNamespace, targetName)
+	} else if !apierrors.IsNotFound(err) {
+		return VM{}, fmt.Errorf("check target vm %s/%s: %w", targetNamespace, targetName, err)
+	}
+
+	runStrategy := strings.TrimSpace(req.RunStrategy)
+	if runStrategy != "" {
+		switch runStrategy {
+		case "Always", "RerunOnFailure", "Manual", "Halted", "Once":
+		default:
+			return VM{}, fmt.Errorf("%w: unsupported runStrategy %q", ErrInvalidVMUpdate, runStrategy)
+		}
+	} else {
+		if rs, ok, _ := unstructured.NestedString(srcVM.Object, "spec", "runStrategy"); ok && rs != "" {
+			runStrategy = rs
+		} else if running, ok, _ := unstructured.NestedBool(srcVM.Object, "spec", "running"); ok && !running {
+			runStrategy = "Halted"
+		} else {
+			runStrategy = "Always"
+		}
+	}
+
+	cloned := srcVM.DeepCopy()
+	unstructured.RemoveNestedField(cloned.Object, "status")
+
+	// Clean metadata and ensure cloned VM starts unprotected.
+	newLabels := make(map[string]string)
+	for k, v := range srcVM.GetLabels() {
+		if k == "vmpire.io/vm" || k == "kubevirt.io/domain" || k == "kubevirt.io/vm" {
+			newLabels[k] = targetName
+		} else {
+			newLabels[k] = v
+		}
+	}
+	newLabels["vmpire.io/cloned-from"] = sanitizeLabelValue(srcName, "vm")
+
+	cloned.Object["metadata"] = map[string]any{
+		"name":      targetName,
+		"namespace": targetNamespace,
+	}
+	cloned.SetLabels(newLabels)
+
+	// Update template labels so pod selectors/identities match the cloned VM name.
+	if tplLabels, ok, _ := unstructured.NestedStringMap(cloned.Object, "spec", "template", "metadata", "labels"); ok && len(tplLabels) > 0 {
+		updatedTplLabels := make(map[string]string, len(tplLabels))
+		for k, v := range tplLabels {
+			if v == srcName || k == "vmpire.io/vm" || k == "kubevirt.io/domain" || k == "kubevirt.io/vm" {
+				updatedTplLabels[k] = targetName
+			} else {
+				updatedTplLabels[k] = v
+			}
+		}
+		_ = unstructured.SetNestedStringMap(cloned.Object, updatedTplLabels, "spec", "template", "metadata", "labels")
+	} else {
+		_ = unstructured.SetNestedStringMap(cloned.Object, map[string]string{"vmpire.io/vm": targetName}, "spec", "template", "metadata", "labels")
+	}
+	unstructured.RemoveNestedField(cloned.Object, "spec", "template", "metadata", "annotations")
+
+	// Clear firmware UUID so the cloned VM gets its own identity.
+	unstructured.RemoveNestedField(cloned.Object, "spec", "template", "spec", "domain", "firmware", "uuid")
+
+	// Update guest hostname if it was unset or matched the source VM name.
+	if hn, ok, _ := unstructured.NestedString(cloned.Object, "spec", "template", "spec", "hostname"); ok && (hn == "" || hn == srcName) {
+		_ = unstructured.SetNestedField(cloned.Object, targetName, "spec", "template", "spec", "hostname")
+	}
+
+	// Regenerate MAC addresses on all network interfaces to prevent L2 collisions.
+	if ifaces, ok, _ := unstructured.NestedSlice(cloned.Object, "spec", "template", "spec", "domain", "devices", "interfaces"); ok && len(ifaces) > 0 {
+		for i, raw := range ifaces {
+			iface, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			iface["macAddress"] = generateMACAddress()
+			ifaces[i] = iface
+		}
+		_ = unstructured.SetNestedSlice(cloned.Object, ifaces, "spec", "template", "spec", "domain", "devices", "interfaces")
+	}
+
+	// Index existing DataVolumeTemplates on source VM for storage size fallback.
+	srcDVSizeByName := make(map[string]string)
+	srcHadDV := false
+	if rawDVTs, ok, _ := unstructured.NestedSlice(srcVM.Object, "spec", "dataVolumeTemplates"); ok && len(rawDVTs) > 0 {
+		srcHadDV = true
+		for _, raw := range rawDVTs {
+			dvt, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			dvtName, _, _ := unstructured.NestedString(dvt, "metadata", "name")
+			if dvtName == "" {
+				continue
+			}
+			if sz, ok, _ := unstructured.NestedString(dvt, "spec", "storage", "resources", "requests", "storage"); ok && sz != "" {
+				srcDVSizeByName[dvtName] = sz
+			} else if sz, ok, _ := unstructured.NestedString(dvt, "spec", "pvc", "resources", "requests", "storage"); ok && sz != "" {
+				srcDVSizeByName[dvtName] = sz
+			}
+		}
+	}
+
+	volumes, _, _ := unstructured.NestedSlice(cloned.Object, "spec", "template", "spec", "volumes")
+	for _, raw := range volumes {
+		if v, ok := raw.(map[string]any); ok {
+			if _, hasDV := v["dataVolume"]; hasDV {
+				srcHadDV = true
+			}
+		}
+	}
+	useCDI := srcHadDV || c.supportsCDIDataVolumes()
+
+	overrideSC := strings.TrimSpace(req.StorageClass)
+	var newDVTemplates []any
+	var pendingCSIClones []corev1.PersistentVolumeClaim
+	pvcSizeHints := make(map[string]string)
+
+	for i, raw := range volumes {
+		vol, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		volName, _ := vol["name"].(string)
+
+		// Update cloud-init hostname if inline userData contains the source VM hostname.
+		for _, ciKey := range []string{"cloudInitNoCloud", "cloudInitConfigDrive"} {
+			if ci, ok := vol[ciKey].(map[string]any); ok {
+				if ud, ok := ci["userData"].(string); ok && ud != "" {
+					ci["userData"] = strings.ReplaceAll(ud, "hostname: "+srcName, "hostname: "+targetName)
+					vol[ciKey] = ci
+				}
+			}
+		}
+
+		var srcClaimName string
+		if dv, ok := vol["dataVolume"].(map[string]any); ok {
+			srcClaimName, _ = dv["name"].(string)
+		} else if pvcRef, ok := vol["persistentVolumeClaim"].(map[string]any); ok {
+			srcClaimName, _ = pvcRef["claimName"].(string)
+		}
+
+		if srcClaimName == "" {
+			volumes[i] = vol
+			continue
+		}
+
+		newClaimName := sanitizeK8sName(targetName + "-" + volName)
+		if newClaimName == "" {
+			newClaimName = sanitizeK8sName(targetName + "-disk")
+		}
+
+		// Inspect source PVC for capacity, request size, accessModes, volumeMode, and storageClassName.
+		diskSizeStr := srcDVSizeByName[srcClaimName]
+		var accessModes []any
+		var csiAccessModes []corev1.PersistentVolumeAccessMode
+		var volumeModeStr string
+		var csiVolumeMode *corev1.PersistentVolumeMode
+		var srcStorageClass string
+
+		if srcPVC, err := c.Typed.CoreV1().PersistentVolumeClaims(srcNamespace).Get(ctx, srcClaimName, metav1.GetOptions{}); err == nil {
+			var chosenQty resource.Quantity
+			if reqQty, ok := srcPVC.Spec.Resources.Requests[corev1.ResourceStorage]; ok && !reqQty.IsZero() {
+				chosenQty = reqQty
+			}
+			if capQty, ok := srcPVC.Status.Capacity[corev1.ResourceStorage]; ok && capQty.Cmp(chosenQty) > 0 {
+				chosenQty = capQty
+			}
+			if !chosenQty.IsZero() {
+				diskSizeStr = chosenQty.String()
+				pvcSizeHints[targetNamespace+"/"+newClaimName] = formatStorageQuantity(chosenQty)
+			}
+			for _, am := range srcPVC.Spec.AccessModes {
+				accessModes = append(accessModes, string(am))
+				csiAccessModes = append(csiAccessModes, am)
+			}
+			if srcPVC.Spec.VolumeMode != nil {
+				volumeModeStr = string(*srcPVC.Spec.VolumeMode)
+				vmCopy := *srcPVC.Spec.VolumeMode
+				csiVolumeMode = &vmCopy
+			}
+			if srcPVC.Spec.StorageClassName != nil {
+				srcStorageClass = *srcPVC.Spec.StorageClassName
+			}
+		}
+
+		if diskSizeStr == "" {
+			diskSizeStr = "10Gi"
+		}
+		if _, ok := pvcSizeHints[targetNamespace+"/"+newClaimName]; !ok {
+			if qty, err := resource.ParseQuantity(diskSizeStr); err == nil {
+				pvcSizeHints[targetNamespace+"/"+newClaimName] = formatStorageQuantity(qty)
+			}
+		}
+		if len(accessModes) == 0 {
+			accessModes = []any{"ReadWriteOnce"}
+			csiAccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+		}
+
+		chosenSC := srcStorageClass
+		if overrideSC != "" {
+			chosenSC = overrideSC
+		}
+
+		if useCDI {
+			storageSpec := map[string]any{
+				"accessModes": accessModes,
+				"resources": map[string]any{
+					"requests": map[string]any{
+						"storage": diskSizeStr,
+					},
+				},
+			}
+			if chosenSC != "" {
+				storageSpec["storageClassName"] = chosenSC
+			}
+			if volumeModeStr != "" && (overrideSC == "" || overrideSC == srcStorageClass) {
+				storageSpec["volumeMode"] = volumeModeStr
+			}
+
+			newDVTemplates = append(newDVTemplates, map[string]any{
+				"metadata": map[string]any{
+					"name": newClaimName,
+				},
+				"spec": map[string]any{
+					"source": map[string]any{
+						"pvc": map[string]any{
+							"namespace": srcNamespace,
+							"name":      srcClaimName,
+						},
+					},
+					"storage": storageSpec,
+				},
+			})
+
+			volumes[i] = map[string]any{
+				"name": volName,
+				"dataVolume": map[string]any{
+					"name": newClaimName,
+				},
+			}
+		} else {
+			if targetNamespace != srcNamespace {
+				return VM{}, fmt.Errorf("%w: cross-namespace disk cloning requires CDI DataVolumes", ErrInvalidVMUpdate)
+			}
+			qty, err := resource.ParseQuantity(diskSizeStr)
+			if err != nil {
+				return VM{}, fmt.Errorf("%w: invalid source PVC storage quantity %q", ErrInvalidVMUpdate, diskSizeStr)
+			}
+			pvcClone := corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      newClaimName,
+					Namespace: targetNamespace,
+					Labels: map[string]string{
+						"vmpire.io/vm": targetName,
+					},
+				},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					AccessModes: csiAccessModes,
+					VolumeMode:  csiVolumeMode,
+					Resources: corev1.VolumeResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceStorage: qty,
+						},
+					},
+					DataSource: &corev1.TypedLocalObjectReference{
+						Kind: "PersistentVolumeClaim",
+						Name: srcClaimName,
+					},
+				},
+			}
+			if chosenSC != "" {
+				scCopy := chosenSC
+				pvcClone.Spec.StorageClassName = &scCopy
+			}
+			pendingCSIClones = append(pendingCSIClones, pvcClone)
+
+			volumes[i] = map[string]any{
+				"name": volName,
+				"persistentVolumeClaim": map[string]any{
+					"claimName": newClaimName,
+				},
+			}
+		}
+	}
+
+	if len(volumes) > 0 {
+		_ = unstructured.SetNestedSlice(cloned.Object, volumes, "spec", "template", "spec", "volumes")
+	}
+	if len(newDVTemplates) > 0 {
+		_ = unstructured.SetNestedSlice(cloned.Object, newDVTemplates, "spec", "dataVolumeTemplates")
+	} else {
+		unstructured.RemoveNestedField(cloned.Object, "spec", "dataVolumeTemplates")
+	}
+
+	unstructured.RemoveNestedField(cloned.Object, "spec", "running")
+	_ = unstructured.SetNestedField(cloned.Object, runStrategy, "spec", "runStrategy")
+
+	// If using pure CSI PVC cloning without CDI, create cloned PVCs first and bind ownerReferences after VM creation.
+	var createdPVCNames []string
+	for _, pvcClone := range pendingCSIClones {
+		if _, err := c.Typed.CoreV1().PersistentVolumeClaims(targetNamespace).Create(ctx, &pvcClone, metav1.CreateOptions{}); err != nil {
+			for _, createdName := range createdPVCNames {
+				_ = c.Typed.CoreV1().PersistentVolumeClaims(targetNamespace).Delete(ctx, createdName, metav1.DeleteOptions{})
+			}
+			return VM{}, fmt.Errorf("create cloned pvc %s/%s: %w", targetNamespace, pvcClone.Name, err)
+		}
+		createdPVCNames = append(createdPVCNames, pvcClone.Name)
+	}
+
+	created, err := c.Dynamic.Resource(vmGVR).Namespace(targetNamespace).Create(ctx, cloned, metav1.CreateOptions{})
+	if err != nil {
+		for _, createdName := range createdPVCNames {
+			_ = c.Typed.CoreV1().PersistentVolumeClaims(targetNamespace).Delete(ctx, createdName, metav1.DeleteOptions{})
+		}
+		return VM{}, fmt.Errorf("create cloned vm %s/%s: %w", targetNamespace, targetName, err)
+	}
+
+	if len(createdPVCNames) > 0 {
+		blockOwner := true
+		isController := true
+		ownerRef := metav1.OwnerReference{
+			APIVersion:         "kubevirt.io/v1",
+			Kind:               "VirtualMachine",
+			Name:               created.GetName(),
+			UID:                created.GetUID(),
+			Controller:         &isController,
+			BlockOwnerDeletion: &blockOwner,
+		}
+		for _, pvcName := range createdPVCNames {
+			if pvcObj, getErr := c.Typed.CoreV1().PersistentVolumeClaims(targetNamespace).Get(ctx, pvcName, metav1.GetOptions{}); getErr == nil {
+				pvcObj.OwnerReferences = append(pvcObj.OwnerReferences, ownerRef)
+				_, _ = c.Typed.CoreV1().PersistentVolumeClaims(targetNamespace).Update(ctx, pvcObj, metav1.UpdateOptions{})
+			}
+		}
+	}
+
+	return buildVM(*created, unstructured.Unstructured{}, false, pvcSizeHints), nil
+}
+
 // DeleteVM deletes a VirtualMachine (and its owned DataVolume/PVC).
 func (c *Client) DeleteVM(ctx context.Context, namespace, name string) error {
 	vmObj, err := c.Dynamic.Resource(vmGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
@@ -567,6 +1016,9 @@ type Client struct {
 	Config  *rest.Config
 	Dynamic dynamic.Interface
 	Typed   kubernetes.Interface
+
+	watchMu   sync.Mutex
+	watchHubs map[string]*vmWatchHub
 }
 
 // NewClient creates a Kubernetes client using in-cluster config or kubeconfig.
@@ -872,6 +1324,15 @@ func (c *Client) VMAction(ctx context.Context, namespace, name, action string) e
 
 // VNCProxy returns an HTTP handler that proxies WebSocket VNC traffic to the VM instance.
 func (c *Client) VNCProxy(namespace, name string) (http.Handler, error) {
+	return c.vmiSubresourceProxy(namespace, name, "vnc")
+}
+
+// SerialConsoleProxy returns an HTTP handler that proxies WebSocket serial console traffic to the VM instance.
+func (c *Client) SerialConsoleProxy(namespace, name string) (http.Handler, error) {
+	return c.vmiSubresourceProxy(namespace, name, "console")
+}
+
+func (c *Client) vmiSubresourceProxy(namespace, name, subresource string) (http.Handler, error) {
 	if c.Config == nil {
 		return nil, fmt.Errorf("kubernetes config not initialized")
 	}
@@ -884,12 +1345,12 @@ func (c *Client) VNCProxy(namespace, name string) (http.Handler, error) {
 	cfg.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	rt, err := rest.TransportFor(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("create vnc transport: %w", err)
+		return nil, fmt.Errorf("create %s transport: %w", subresource, err)
 	}
 
 	subresourcePath := strings.TrimRight(targetURL.Path, "/") +
-		fmt.Sprintf("/apis/subresources.kubevirt.io/v1/namespaces/%s/virtualmachineinstances/%s/vnc",
-			url.PathEscape(namespace), url.PathEscape(name))
+		fmt.Sprintf("/apis/subresources.kubevirt.io/v1/namespaces/%s/virtualmachineinstances/%s/%s",
+			url.PathEscape(namespace), url.PathEscape(name), url.PathEscape(subresource))
 
 	proxy := &httputil.ReverseProxy{
 		Transport: rt,
@@ -902,7 +1363,7 @@ func (c *Client) VNCProxy(namespace, name string) (http.Handler, error) {
 			pr.Out.Header.Del("Origin")
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			log.Printf("vnc proxy error for %s/%s: %v", namespace, name, err)
+			log.Printf("%s proxy error for %s/%s: %v", subresource, namespace, name, err)
 			http.Error(w, err.Error(), http.StatusBadGateway)
 		},
 	}

@@ -151,12 +151,13 @@ export interface VMTemplate {
   id: string;
   name: string;
   os: string;
-  size: 'mini' | 'small' | 'medium';
+  size: 'mini' | 'small' | 'medium' | 'custom';
   cpu: number;
   memory: string;
   disk: string;
   imageUrl: string;
   description: string;
+  custom?: boolean;
 }
 
 export async function fetchTemplates(): Promise<VMTemplate[]> {
@@ -184,6 +185,7 @@ export async function fetchStorageClasses(): Promise<StorageClassInfo[]> {
 
 export interface ProvisionRequest {
   templateId: string;
+  imageUrl?: string;
   name?: string;
   namespace?: string;
   cpu?: number;
@@ -237,4 +239,59 @@ export async function runVMAction(namespace: string, name: string, action: VMAct
     { method: 'POST' }
   );
   await parseJSON<{ status: string }>(res);
+}
+
+export interface CloneRequest {
+  name: string;
+  namespace?: string;
+  runStrategy?: string;
+  storageClass?: string;
+}
+
+export async function cloneVM(
+  namespace: string,
+  name: string,
+  payload: CloneRequest
+): Promise<VM> {
+  const res = await fetch(
+    `api/vms/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/clone`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+  return parseJSON<VM>(res);
+}
+
+export interface VMEventCallbacks {
+  onVMs: (vms: VM[]) => void;
+  onOpen?: () => void;
+  onError?: () => void;
+}
+
+export function subscribeVMEvents(callbacks: VMEventCallbacks, namespace = ''): () => void {
+  const query = namespace ? `?namespace=${encodeURIComponent(namespace)}` : '';
+  const es = new EventSource(`api/vms/events${query}`);
+
+  es.onopen = () => {
+    callbacks.onOpen?.();
+  };
+
+  es.addEventListener('vms', (ev: MessageEvent) => {
+    try {
+      const parsed = JSON.parse(ev.data) as VMListResponse;
+      callbacks.onVMs(parsed.items ?? []);
+    } catch {
+      // Ignore malformed frame.
+    }
+  });
+
+  es.onerror = () => {
+    callbacks.onError?.();
+  };
+
+  return () => {
+    es.close();
+  };
 }

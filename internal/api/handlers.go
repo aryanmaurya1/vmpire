@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -30,6 +31,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/auth/me", s.handleMe)
 	mux.HandleFunc("GET /api/vms", s.requireAuth(s.handleListVMs))
+	mux.HandleFunc("GET /api/vms/events", s.requireAuth(s.handleVMEvents))
 	mux.HandleFunc("GET /api/templates", s.requireAuth(s.handleListTemplates))
 	mux.HandleFunc("GET /api/networks", s.requireAuth(s.handleListNetworks))
 	mux.HandleFunc("GET /api/storageclasses", s.requireAuth(s.handleListStorageClasses))
@@ -38,7 +40,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/vms/{namespace}/{name}", s.requireAuth(s.handleUpdateVM))
 	mux.HandleFunc("DELETE /api/vms/{namespace}/{name}", s.requireAuth(s.handleDeleteVM))
 	mux.HandleFunc("POST /api/vms/{namespace}/{name}/protect", s.requireAuth(s.handleProtectVM))
+	mux.HandleFunc("POST /api/vms/{namespace}/{name}/clone", s.requireAuth(s.handleCloneVM))
 	mux.HandleFunc("GET /api/vms/{namespace}/{name}/vnc", s.requireAuth(s.handleVMVNC))
+	mux.HandleFunc("GET /api/vms/{namespace}/{name}/console", s.requireAuth(s.handleVMConsole))
 	mux.HandleFunc("POST /api/vms/{namespace}/{name}/{action}", s.requireAuth(s.handleVMAction))
 }
 
@@ -246,11 +250,111 @@ func (s *Server) handleUpdateVM(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
+func (s *Server) handleVMEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "streaming unsupported",
+		})
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprint(w, ": connected\n\n")
+	flusher.Flush()
+
+	namespace := r.URL.Query().Get("namespace")
+	updates := s.kube.SubscribeVMs(r.Context(), namespace)
+
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case vms, open := <-updates:
+			if !open {
+				return
+			}
+			payload, err := json.Marshal(map[string]any{
+				"items": vms,
+				"count": len(vms),
+			})
+			if err != nil {
+				continue
+			}
+			if _, err := fmt.Fprintf(w, "event: vms\ndata: %s\n\n", payload); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-heartbeat.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleCloneVM(w http.ResponseWriter, r *http.Request) {
+	namespace := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	var req kube.CloneRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	cloned, err := s.kube.CloneVM(ctx, namespace, name, req)
+	if err != nil {
+		switch {
+		case errors.Is(err, kube.ErrInvalidVMUpdate):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		case apierrors.IsNotFound(err):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "virtual machine not found"})
+		case apierrors.IsAlreadyExists(err):
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, cloned)
+}
+
 func (s *Server) handleVMVNC(w http.ResponseWriter, r *http.Request) {
 	namespace := r.PathValue("namespace")
 	name := r.PathValue("name")
 
 	proxy, err := s.kube.VNCProxy(namespace, name)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": err.Error(),
+		})
+		return
+	}
+
+	proxy.ServeHTTP(w, r)
+}
+
+func (s *Server) handleVMConsole(w http.ResponseWriter, r *http.Request) {
+	namespace := r.PathValue("namespace")
+	name := r.PathValue("name")
+
+	proxy, err := s.kube.SerialConsoleProxy(namespace, name)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error": err.Error(),

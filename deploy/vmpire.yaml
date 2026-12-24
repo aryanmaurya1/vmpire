@@ -21,10 +21,14 @@ rules:
       - "virtualmachines/stop"
       - "virtualmachines/restart"
       - "virtualmachineinstances/vnc"
+      - "virtualmachineinstances/console"
     verbs: ["get", "put", "update"]
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: ["cdi.kubevirt.io"]
+    resources: ["datavolumes", "datavolumes/source"]
+    verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: ["k8s.cni.cncf.io"]
     resources: ["network-attachment-definitions"]
     verbs: ["get", "list"]

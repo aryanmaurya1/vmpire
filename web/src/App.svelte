@@ -10,13 +10,22 @@
     logout,
     runVMAction,
     setVMProtected,
+    subscribeVMEvents,
     UnauthorizedError,
     type VM,
     type VMAction,
     type VMDetail,
     type VMTemplate,
   } from './lib/api';
+  import {
+    createBlankCustomTemplate,
+    deleteSavedTemplate,
+    loadSavedTemplates,
+    saveCustomTemplate,
+    type NewSavedTemplateInput,
+  } from './lib/templates';
   import { applyTheme, getInitialTheme, type Theme } from './lib/theme';
+  import CloneVMModal from './lib/CloneVMModal.svelte';
   import EditVMModal from './lib/EditVMModal.svelte';
   import ProvisionVMModal from './lib/ProvisionVMModal.svelte';
   import VMDetailPage from './lib/VMDetailPage.svelte';
@@ -38,13 +47,20 @@
   let pendingActions = $state<Record<string, ConfirmAction>>({});
   let confirmTarget = $state<{ vm: VM; action: ConfirmAction } | null>(null);
   let editTarget = $state<VM | null>(null);
+  let cloneTarget = $state<VM | null>(null);
   let unprotectTarget = $state<VM | null>(null);
   let unprotectPassword = $state('');
   let unprotectError = $state('');
   let unprotecting = $state(false);
   let templates = $state<VMTemplate[]>([]);
+  let savedTemplates = $state<VMTemplate[]>(loadSavedTemplates());
+  let deleteTemplateTarget = $state<VMTemplate | null>(null);
   let provisionTemplate = $state<VMTemplate | null>(null);
   let provisionNotice = $state('');
+  let selectedKeys = $state<Record<string, boolean>>({});
+  let bulkConfirmAction = $state<ConfirmAction | null>(null);
+  let bulkRunning = $state(false);
+  let sseConnected = $state(false);
   let copiedKey = $state('');
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let theme = $state<Theme>(getInitialTheme());
@@ -57,6 +73,8 @@
   let detailError = $state('');
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let stopSSE: (() => void) | null = null;
+  let lastSelectedSnapshot = '';
 
   let selectedVM = $derived.by(() => {
     if (!selectedVMRef) return null;
@@ -91,6 +109,73 @@
       })
       .sort((a, b) => Number(Boolean(b.protected)) - Number(Boolean(a.protected)))
   );
+
+  let allTemplates = $derived([...templates, ...savedTemplates]);
+
+  let selectedVMs = $derived(allVMs.filter((vm) => Boolean(selectedKeys[vmKey(vm)])));
+  let allFilteredSelected = $derived(
+    filteredVMs.length > 0 && filteredVMs.every((vm) => Boolean(selectedKeys[vmKey(vm)]))
+  );
+  let someFilteredSelected = $derived(
+    filteredVMs.some((vm) => Boolean(selectedKeys[vmKey(vm)])) && !allFilteredSelected
+  );
+
+  function eligibleBulkVMs(action: ConfirmAction, list: VM[]): VM[] {
+    return list.filter((vm) => {
+      if (pendingActions[vmKey(vm)]) return false;
+      const stopped = vm.status.toLowerCase() === 'stopped';
+      if (action === 'start') return stopped;
+      if (action === 'stop' || action === 'restart') return !stopped;
+      if (action === 'delete') return !vm.protected;
+      return false;
+    });
+  }
+
+  let bulkEligibleStart = $derived(eligibleBulkVMs('start', selectedVMs));
+  let bulkEligibleRestart = $derived(eligibleBulkVMs('restart', selectedVMs));
+  let bulkEligibleStop = $derived(eligibleBulkVMs('stop', selectedVMs));
+  let bulkEligibleDelete = $derived(eligibleBulkVMs('delete', selectedVMs));
+  let bulkConfirmTargets = $derived(
+    bulkConfirmAction ? eligibleBulkVMs(bulkConfirmAction, selectedVMs) : []
+  );
+
+  function setIndeterminate(node: HTMLInputElement, value: boolean) {
+    node.indeterminate = value;
+    return {
+      update(next: boolean) {
+        node.indeterminate = next;
+      },
+    };
+  }
+
+  function toggleSelectVM(vm: VM) {
+    const key = vmKey(vm);
+    const next = { ...selectedKeys };
+    if (next[key]) {
+      delete next[key];
+    } else {
+      next[key] = true;
+    }
+    selectedKeys = next;
+  }
+
+  function toggleSelectAllFiltered() {
+    const next = { ...selectedKeys };
+    if (allFilteredSelected) {
+      for (const vm of filteredVMs) {
+        delete next[vmKey(vm)];
+      }
+    } else {
+      for (const vm of filteredVMs) {
+        next[vmKey(vm)] = true;
+      }
+    }
+    selectedKeys = next;
+  }
+
+  function clearSelection() {
+    selectedKeys = {};
+  }
 
   function statusClass(status: string): string {
     const s = (status || '').toLowerCase();
@@ -214,6 +299,28 @@
     editTarget = vm;
   }
 
+  function openClone(vm: VM) {
+    provisionNotice = '';
+    cloneTarget = vm;
+  }
+
+  function handleUnauthorized() {
+    stopPolling();
+    authenticatedUser = null;
+    allVMs = [];
+    templates = [];
+    selectedKeys = {};
+    selectedVMRef = null;
+    vmDetail = null;
+    editTarget = null;
+    cloneTarget = null;
+    provisionTemplate = null;
+    unprotectTarget = null;
+    confirmTarget = null;
+    bulkConfirmAction = null;
+    deleteTemplateTarget = null;
+  }
+
   async function toggleProtect(vm: VM) {
     const key = vmKey(vm);
     if (pendingActions[key]) return;
@@ -288,10 +395,92 @@
     provisionTemplate = tpl;
   }
 
+  function openCustomImageModal() {
+    provisionNotice = '';
+    provisionTemplate = createBlankCustomTemplate();
+  }
+
+  function handleSaveCustomTemplate(input: NewSavedTemplateInput) {
+    savedTemplates = saveCustomTemplate(input);
+  }
+
+  function confirmDeleteSavedTemplate() {
+    if (!deleteTemplateTarget) return;
+    savedTemplates = deleteSavedTemplate(deleteTemplateTarget.id);
+    deleteTemplateTarget = null;
+  }
+
   async function handleProvisioned(created: VM) {
     provisionTemplate = null;
-    provisionNotice = `Provisioned ${created.namespace}/${created.name} (QCOW2 image importing...)`;
+    provisionNotice = `Provisioned ${created.namespace}/${created.name} (disk image importing...)`;
     await loadVMs();
+  }
+
+  async function handleCloned(created: VM) {
+    cloneTarget = null;
+    provisionNotice = `Cloned ${created.namespace}/${created.name} (cloning disk volumes...)`;
+    await loadVMs();
+  }
+
+  async function confirmBulkAction() {
+    if (!bulkConfirmAction) return;
+    const action = bulkConfirmAction;
+    const targets = eligibleBulkVMs(action, selectedVMs);
+    bulkConfirmAction = null;
+    if (targets.length === 0) return;
+
+    const busyPatch: Record<string, ConfirmAction> = {};
+    for (const vm of targets) {
+      busyPatch[vmKey(vm)] = action;
+    }
+    pendingActions = { ...pendingActions, ...busyPatch };
+    bulkRunning = true;
+    error = '';
+
+    try {
+      const results = await Promise.allSettled(
+        targets.map(async (vm) => {
+          if (action === 'delete') {
+            await deleteVM(vm.namespace, vm.name);
+          } else {
+            await runVMAction(vm.namespace, vm.name, action);
+          }
+          return vm;
+        })
+      );
+
+      const failures: string[] = [];
+      const nextSelected = { ...selectedKeys };
+      for (let i = 0; i < results.length; i++) {
+        const res = results[i];
+        const vm = targets[i];
+        if (res.status === 'rejected') {
+          if (res.reason instanceof UnauthorizedError) {
+            handleUnauthorized();
+            return;
+          }
+          const msg = res.reason instanceof Error ? res.reason.message : String(res.reason);
+          failures.push(`${vm.namespace}/${vm.name}: ${msg}`);
+        } else if (action === 'delete') {
+          delete nextSelected[vmKey(vm)];
+          if (selectedVMRef?.namespace === vm.namespace && selectedVMRef?.name === vm.name) {
+            closeVM();
+          }
+        }
+      }
+      selectedKeys = nextSelected;
+      if (failures.length > 0) {
+        error = failures.join(' | ');
+      }
+      await loadVMs();
+    } finally {
+      const nextPending = { ...pendingActions };
+      for (const vm of targets) {
+        delete nextPending[vmKey(vm)];
+      }
+      pendingActions = nextPending;
+      bulkRunning = false;
+    }
   }
 
   async function confirmAction() {
@@ -329,33 +518,102 @@
     }
   }
 
-  function stopPolling() {
+  function stopFallbackPolling() {
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
   }
 
+  function startFallbackPolling() {
+    if (pollTimer) return;
+    pollTimer = setInterval(loadVMs, 10000);
+  }
+
+  function stopPolling() {
+    stopFallbackPolling();
+    if (stopSSE) {
+      stopSSE();
+      stopSSE = null;
+    }
+    sseConnected = false;
+  }
+
+  function applyVMList(vms: VM[], live = false) {
+    allVMs = vms;
+    loading = false;
+    updatedAt = `${live ? 'Live • ' : 'Updated '}${new Date().toLocaleTimeString()}`;
+
+    // Prune deleted VMs from multi-select state.
+    const valid = new Set(vms.map((v) => vmKey(v)));
+    let pruned = false;
+    const nextSel: Record<string, boolean> = {};
+    for (const k of Object.keys(selectedKeys)) {
+      if (valid.has(k)) {
+        nextSel[k] = true;
+      } else {
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      selectedKeys = nextSel;
+    }
+
+    if (selectedVMRef) {
+      const match = vms.find(
+        (v) => v.namespace === selectedVMRef!.namespace && v.name === selectedVMRef!.name
+      );
+      const snap = match ? JSON.stringify(match) : '';
+      if (!live || snap !== lastSelectedSnapshot) {
+        lastSelectedSnapshot = snap;
+        void loadVMDetail(selectedVMRef.namespace, selectedVMRef.name);
+      }
+    } else {
+      lastSelectedSnapshot = '';
+    }
+  }
+
   function startPolling() {
     stopPolling();
-    pollTimer = setInterval(loadVMs, 10000);
+    stopSSE = subscribeVMEvents({
+      onOpen: () => {
+        sseConnected = true;
+        stopFallbackPolling();
+      },
+      onVMs: (vms) => {
+        sseConnected = true;
+        stopFallbackPolling();
+        error = '';
+        applyVMList(vms, true);
+      },
+      onError: () => {
+        sseConnected = false;
+        void (async () => {
+          try {
+            const session = await checkSession();
+            if (!session?.authenticated) {
+              handleUnauthorized();
+              return;
+            }
+          } catch {
+            // Network interruption — fall back to polling while EventSource retries.
+          }
+          if (authenticatedUser) {
+            startFallbackPolling();
+          }
+        })();
+      },
+    });
   }
 
   async function loadVMs() {
     try {
       error = '';
-      allVMs = await fetchVMs();
-      updatedAt = `Updated ${new Date().toLocaleTimeString()}`;
-      if (selectedVMRef) {
-        void loadVMDetail(selectedVMRef.namespace, selectedVMRef.name);
-      }
+      const vms = await fetchVMs();
+      applyVMList(vms, sseConnected);
     } catch (err) {
       if (err instanceof UnauthorizedError) {
-        authenticatedUser = null;
-        allVMs = [];
-        selectedVMRef = null;
-        vmDetail = null;
-        stopPolling();
+        handleUnauthorized();
         return;
       }
       error = err instanceof Error ? err.message : String(err);
@@ -398,14 +656,7 @@
   async function handleLogout() {
     stopPolling();
     await logout();
-    authenticatedUser = null;
-    allVMs = [];
-    templates = [];
-    selectedVMRef = null;
-    vmDetail = null;
-    editTarget = null;
-    provisionTemplate = null;
-    unprotectTarget = null;
+    handleUnauthorized();
     loginPassword = '';
   }
 
@@ -413,8 +664,11 @@
     applyTheme(theme);
     const syncFromHash = () => {
       editTarget = null;
+      cloneTarget = null;
       provisionTemplate = null;
       confirmTarget = null;
+      bulkConfirmAction = null;
+      deleteTemplateTarget = null;
       unprotectTarget = null;
       const parsed = parseVMHash();
       if (parsed) {
@@ -517,7 +771,35 @@
   </button>
 {/snippet}
 
+{#snippet selectCheckbox(vm: VM)}
+  <input
+    type="checkbox"
+    class="vm-select-cb"
+    checked={Boolean(selectedKeys[vmKey(vm)])}
+    aria-label={`Select ${vm.namespace}/${vm.name}`}
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => e.stopPropagation()}
+    onchange={() => toggleSelectVM(vm)}
+  />
+{/snippet}
+
 {#snippet actionButtons(vm: VM, busy?: ConfirmAction)}
+  <button
+    type="button"
+    class="icon-btn"
+    disabled={Boolean(busy)}
+    onclick={(e) => {
+      e.stopPropagation();
+      openClone(vm);
+    }}
+    aria-label="Clone VM"
+    title="Clone"
+  >
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  </button>
   <button
     type="button"
     class="icon-btn"
@@ -737,22 +1019,116 @@
     />
   {:else}
     <div class="meta">
-      <span>
-        {#if error}
-          Error: {error}
-        {:else if loading}
-          Loading VMs...
-        {:else}
-          {filteredVMs.length} VM{filteredVMs.length === 1 ? '' : 's'} shown ({allVMs.length} total)
+      <div class="meta-left">
+        {#if viewMode === 'grid' && filteredVMs.length > 0 && !loading}
+          <label class="select-all-grid">
+            <input
+              type="checkbox"
+              class="vm-select-cb"
+              checked={allFilteredSelected}
+              use:setIndeterminate={someFilteredSelected}
+              onchange={toggleSelectAllFiltered}
+              aria-label="Select all shown VMs"
+            />
+            <span>Select all</span>
+          </label>
         {/if}
+        <span>
+          {#if error}
+            Error: {error}
+          {:else if loading}
+            Loading VMs...
+          {:else}
+            {filteredVMs.length} VM{filteredVMs.length === 1 ? '' : 's'} shown ({allVMs.length} total)
+          {/if}
+        </span>
+      </div>
+      <span class="meta-status">
+        {#if sseConnected}
+          <span class="live-dot" title="Real-time SSE watch active"></span>
+        {/if}
+        <span>{updatedAt}</span>
       </span>
-      <span>{updatedAt}</span>
     </div>
+
+    {#if selectedVMs.length > 0}
+      <div class="bulk-bar" role="region" aria-label="Bulk VM actions">
+        <div class="bulk-count">
+          <strong>{selectedVMs.length}</strong> VM{selectedVMs.length === 1 ? '' : 's'} selected
+        </div>
+        <div class="bulk-actions">
+          <button
+            type="button"
+            disabled={bulkRunning || bulkEligibleStart.length === 0}
+            onclick={() => (bulkConfirmAction = 'start')}
+            title="Start selected stopped VMs"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="6 4 20 12 6 20 6 4" />
+            </svg>
+            <span>Start ({bulkEligibleStart.length})</span>
+          </button>
+          <button
+            type="button"
+            disabled={bulkRunning || bulkEligibleRestart.length === 0}
+            onclick={() => (bulkConfirmAction = 'restart')}
+            title="Restart selected running VMs"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
+            <span>Restart ({bulkEligibleRestart.length})</span>
+          </button>
+          <button
+            type="button"
+            disabled={bulkRunning || bulkEligibleStop.length === 0}
+            onclick={() => (bulkConfirmAction = 'stop')}
+            title="Shutdown selected running VMs"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+              <line x1="12" y1="2" x2="12" y2="12" />
+            </svg>
+            <span>Shutdown ({bulkEligibleStop.length})</span>
+          </button>
+          <button
+            type="button"
+            class="bulk-danger"
+            disabled={bulkRunning || bulkEligibleDelete.length === 0}
+            onclick={() => (bulkConfirmAction = 'delete')}
+            title="Delete selected unprotected VMs"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6" />
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+              <path d="M10 11v6M14 11v6" />
+              <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+            </svg>
+            <span>Delete ({bulkEligibleDelete.length})</span>
+          </button>
+          <button type="button" onclick={clearSelection} disabled={bulkRunning}>
+            Clear
+          </button>
+        </div>
+      </div>
+    {/if}
 
     {#if viewMode === 'table'}
       <table>
         <thead>
           <tr>
+            <th class="select-col">
+              <input
+                type="checkbox"
+                class="vm-select-cb"
+                checked={allFilteredSelected}
+                disabled={loading || filteredVMs.length === 0}
+                use:setIndeterminate={someFilteredSelected}
+                onchange={toggleSelectAllFiltered}
+                aria-label="Select all shown VMs"
+              />
+            </th>
             <th>Name</th>
             <th>Namespace</th>
             <th>Status</th>
@@ -765,18 +1141,23 @@
         </thead>
         <tbody>
           {#if loading}
-            <tr><td colspan="8" class="empty">Loading...</td></tr>
+            <tr><td colspan="9" class="empty">Loading...</td></tr>
           {:else if filteredVMs.length === 0}
-            <tr><td colspan="8" class="empty">No virtual machines found</td></tr>
+            <tr><td colspan="9" class="empty">No virtual machines found</td></tr>
           {:else}
             {#each filteredVMs as vm (`${vm.namespace}/${vm.name}`)}
               {@const busy = pendingActions[vmKey(vm)]}
+              {@const isSelected = Boolean(selectedKeys[vmKey(vm)])}
               <tr
                 class="vm-row-clickable"
+                class:selected={isSelected}
                 tabindex="0"
                 onclick={() => openVM(vm)}
                 onkeydown={(e) => handleCardKeydown(e, vm)}
               >
+                <td class="select-col" onclick={(e) => e.stopPropagation()}>
+                  {@render selectCheckbox(vm)}
+                </td>
                 <td>
                   <div class="name-with-protect">
                     {@render protectButton(vm)}
@@ -807,8 +1188,10 @@
       <div class="vm-grid">
         {#each filteredVMs as vm (`${vm.namespace}/${vm.name}`)}
           {@const busy = pendingActions[vmKey(vm)]}
+          {@const isSelected = Boolean(selectedKeys[vmKey(vm)])}
           <div
             class="vm-card"
+            class:selected={isSelected}
             role="button"
             tabindex="0"
             onclick={() => openVM(vm)}
@@ -816,6 +1199,7 @@
           >
             <div class="vm-card-head">
               <div class="vm-card-title">
+                {@render selectCheckbox(vm)}
                 {@render protectButton(vm)}
                 <div>
                   <div class="vm-name">{vm.name}</div>
@@ -850,21 +1234,30 @@
       </div>
     {/if}
 
-    {#if templates.length > 0}
-      <section class="templates-section" aria-label="Quick provision VM templates">
-        <div class="templates-head">
-          <div>
-            <h2>Quick Provision Templates</h2>
-            <p class="templates-sub">
-              One-click QCOW2 cloud images in namespace <span class="mono">{selectedNamespace || 'default'}</span> (default login: <span class="mono">root / vmpire</span>)
-            </p>
-          </div>
+    <section class="templates-section" aria-label="Quick provision VM templates">
+      <div class="templates-head">
+        <div>
+          <h2>Quick Provision Templates</h2>
+          <p class="templates-sub">
+            One-click QCOW2 or custom cloud images in namespace <span class="mono">{selectedNamespace || 'default'}</span> (default login: <span class="mono">root / vmpire</span>)
+          </p>
+        </div>
+        <div class="templates-head-actions">
           {#if provisionNotice}
             <div class="provision-notice">{provisionNotice}</div>
           {/if}
+          <button type="button" class="custom-img-btn" onclick={openCustomImageModal}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+            <span>Custom Image URL</span>
+          </button>
         </div>
+      </div>
+      {#if allTemplates.length > 0}
         <div class="template-grid">
-          {#each templates as tpl (tpl.id)}
+          {#each allTemplates as tpl (tpl.id)}
             <div class="template-card">
               <div class="template-top">
                 <div class="template-title-wrap">
@@ -907,8 +1300,10 @@
                         <path d="M7 16l4.2-6 3 3.8 2.8-3.3L19 16H7z" fill="#fff" />
                       </svg>
                     {:else}
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <rect x="4" y="4" width="16" height="16" rx="3" />
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+                        <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
+                        <line x1="12" y1="22.08" x2="12" y2="12" />
                       </svg>
                     {/if}
                   </div>
@@ -922,26 +1317,42 @@
               <div class="template-footer">
                 <div class="template-meta mono">
                   <span>{tpl.cpu} vCPU / {tpl.memory} / {tpl.disk}</span>
-                  <span class="qcow-tag">QCOW2</span>
+                  <span class="qcow-tag">{tpl.custom ? 'Saved' : 'QCOW2'}</span>
                 </div>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  onclick={() => openProvisionModal(tpl)}
-                  aria-label={`Provision ${tpl.name} (${tpl.size})`}
-                  title="Provision VM"
-                >
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <line x1="12" y1="5" x2="12" y2="19" />
-                    <line x1="5" y1="12" x2="19" y2="12" />
-                  </svg>
-                </button>
+                <div class="template-card-btns">
+                  {#if tpl.custom}
+                    <button
+                      type="button"
+                      class="icon-btn danger"
+                      onclick={() => (deleteTemplateTarget = tpl)}
+                      aria-label={`Delete saved template ${tpl.name}`}
+                      title="Delete saved template"
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="3 6 5 6 21 6" />
+                        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                      </svg>
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    onclick={() => openProvisionModal(tpl)}
+                    aria-label={`Provision ${tpl.name} (${tpl.size})`}
+                    title="Provision VM"
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <line x1="12" y1="5" x2="12" y2="19" />
+                      <line x1="5" y1="12" x2="19" y2="12" />
+                    </svg>
+                  </button>
+                </div>
               </div>
             </div>
           {/each}
         </div>
-      </section>
-    {/if}
+      {/if}
+    </section>
   {/if}
 </main>
 
@@ -952,6 +1363,10 @@
         unprotectTarget = null;
       } else if (confirmTarget) {
         confirmTarget = null;
+      } else if (bulkConfirmAction && !bulkRunning) {
+        bulkConfirmAction = null;
+      } else if (deleteTemplateTarget) {
+        deleteTemplateTarget = null;
       }
     }
   }}
@@ -1002,16 +1417,17 @@
     defaultNamespace={selectedNamespace || 'default'}
     onClose={() => (provisionTemplate = null)}
     onProvisioned={handleProvisioned}
-    onUnauthorized={() => {
-      authenticatedUser = null;
-      allVMs = [];
-      templates = [];
-      selectedVMRef = null;
-      vmDetail = null;
-      editTarget = null;
-      provisionTemplate = null;
-      stopPolling();
-    }}
+    onSaveTemplate={handleSaveCustomTemplate}
+    onUnauthorized={handleUnauthorized}
+  />
+{/if}
+
+{#if cloneTarget}
+  <CloneVMModal
+    vm={cloneTarget}
+    onClose={() => (cloneTarget = null)}
+    onCloned={handleCloned}
+    onUnauthorized={handleUnauthorized}
   />
 {/if}
 
@@ -1021,15 +1437,71 @@
     initialDetail={vmDetail}
     onClose={() => (editTarget = null)}
     onSaved={handleVMSaved}
-    onUnauthorized={() => {
-      authenticatedUser = null;
-      allVMs = [];
-      selectedVMRef = null;
-      vmDetail = null;
-      editTarget = null;
-      stopPolling();
-    }}
+    onUnauthorized={handleUnauthorized}
   />
+{/if}
+
+{#if deleteTemplateTarget}
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) deleteTemplateTarget = null;
+    }}
+  >
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="del-tpl-title">
+      <h2 id="del-tpl-title">Delete Saved Template</h2>
+      <p>
+        Remove saved template <strong>{deleteTemplateTarget.name}</strong> from Quick Provision Templates?
+      </p>
+      <div class="modal-actions">
+        <button type="button" onclick={() => (deleteTemplateTarget = null)}>Cancel</button>
+        <button type="button" class="btn-danger" onclick={confirmDeleteSavedTemplate}>
+          Delete
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if bulkConfirmAction}
+  {@const label = actionLabel(bulkConfirmAction)}
+  {@const skipped = selectedVMs.length - bulkConfirmTargets.length}
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget && !bulkRunning) bulkConfirmAction = null;
+    }}
+  >
+    <div class="modal bulk-modal" role="dialog" aria-modal="true" aria-labelledby="bulk-confirm-title">
+      <h2 id="bulk-confirm-title">{label} {bulkConfirmTargets.length} VM{bulkConfirmTargets.length === 1 ? '' : 's'}</h2>
+      <p>
+        Are you sure you want to {label.toLowerCase()} the following virtual machine{bulkConfirmTargets.length === 1 ? '' : 's'}?
+      </p>
+      <div class="bulk-target-list">
+        {#each bulkConfirmTargets as t (`${t.namespace}/${t.name}`)}
+          <span class="bulk-target-chip mono">{t.namespace}/{t.name}</span>
+        {/each}
+      </div>
+      {#if skipped > 0}
+        <p class="bulk-skip-note">
+          {skipped} selected VM{skipped === 1 ? ' is' : 's are'} ineligible ({bulkConfirmAction === 'delete' ? 'protected' : 'already in target state'}) and will be skipped.
+        </p>
+      {/if}
+      <div class="modal-actions">
+        <button type="button" onclick={() => (bulkConfirmAction = null)} disabled={bulkRunning}>Cancel</button>
+        <button
+          type="button"
+          class={bulkConfirmAction === 'stop' || bulkConfirmAction === 'delete' ? 'btn-danger' : 'btn-primary'}
+          disabled={bulkRunning || bulkConfirmTargets.length === 0}
+          onclick={confirmBulkAction}
+        >
+          {label} ({bulkConfirmTargets.length})
+        </button>
+      </div>
+    </div>
+  </div>
 {/if}
 
 {#if confirmTarget}
@@ -1183,9 +1655,114 @@
   .meta {
     display: flex;
     justify-content: space-between;
+    align-items: center;
+    gap: 12px;
     color: var(--muted);
     margin-bottom: 12px;
     font-size: 12px;
+    flex-wrap: wrap;
+  }
+  .meta-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .select-all-grid {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+    color: var(--text);
+  }
+  .meta-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--green);
+    display: inline-block;
+  }
+  .vm-select-cb {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    padding: 0;
+    accent-color: var(--blue);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .select-col {
+    width: 36px;
+    padding-right: 4px;
+  }
+  .bulk-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    background: var(--surface);
+    border: 1px solid var(--blue);
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+  }
+  .bulk-count {
+    font-size: 13px;
+    color: var(--text);
+  }
+  .bulk-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .bulk-actions button {
+    gap: 6px;
+    padding: 6px 10px;
+  }
+  .bulk-actions button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .bulk-actions button svg {
+    width: 13px;
+    height: 13px;
+    display: block;
+  }
+  .bulk-actions button.bulk-danger:hover:not(:disabled) {
+    border-color: var(--red);
+    color: var(--red);
+  }
+  .bulk-modal {
+    max-width: 440px;
+  }
+  .bulk-target-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-height: 150px;
+    overflow-y: auto;
+    padding: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .bulk-target-chip {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 2px 7px;
+    color: var(--text);
+  }
+  .bulk-skip-note {
+    font-size: 12px;
+    color: var(--amber);
   }
   table {
     width: 100%;
@@ -1217,6 +1794,9 @@
   }
   .vm-row-clickable:hover {
     background: rgba(59, 130, 246, 0.06);
+  }
+  .vm-row-clickable.selected {
+    background: rgba(59, 130, 246, 0.1);
   }
   .vm-row-clickable:focus-visible,
   .vm-card:focus-visible {
@@ -1275,6 +1855,10 @@
   }
   .vm-card:hover {
     border-color: var(--blue);
+  }
+  .vm-card.selected {
+    border-color: var(--blue);
+    background: rgba(59, 130, 246, 0.06);
   }
   .vm-card-head {
     display: flex;
@@ -1480,6 +2064,31 @@
     margin: 4px 0 0;
     color: var(--muted);
     font-size: 12px;
+  }
+  .templates-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .custom-img-btn {
+    gap: 6px;
+    font-weight: 500;
+  }
+  .custom-img-btn svg {
+    width: 14px;
+    height: 14px;
+    display: block;
+  }
+  .template-card-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .size-badge.custom {
+    background: transparent;
+    border: 1px solid var(--blue);
+    color: var(--blue);
   }
   .provision-notice {
     color: var(--green);
