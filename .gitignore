@@ -7,5 +7,6 @@ web/dist/
 
 # OS / editor files
 .DS_Store
+*:Zone.Identifier
 *.swp
 *~
