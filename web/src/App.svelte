@@ -24,6 +24,7 @@
     saveCustomTemplate,
     type NewSavedTemplateInput,
   } from './lib/templates';
+  import { copyToClipboard } from './lib/clipboard';
   import { applyTheme, getInitialTheme, type Theme } from './lib/theme';
   import CloneVMModal from './lib/CloneVMModal.svelte';
   import EditVMModal from './lib/EditVMModal.svelte';
@@ -63,9 +64,25 @@
   let sseConnected = $state(false);
   let copiedKey = $state('');
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  function readStorage(key: string): string | null {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStorage(key: string, value: string) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // Ignore storage errors when storage is blocked or full.
+    }
+  }
+
   let theme = $state<Theme>(getInitialTheme());
   let viewMode = $state<'table' | 'grid'>(
-    localStorage.getItem('vmpire-view') === 'grid' ? 'grid' : 'table'
+    readStorage('vmpire-view') === 'grid' ? 'grid' : 'table'
   );
   let selectedVMRef = $state<{ namespace: string; name: string } | null>(null);
   let vmDetail = $state<VMDetail | null>(null);
@@ -192,7 +209,7 @@
 
   function setViewMode(mode: 'table' | 'grid') {
     viewMode = mode;
-    localStorage.setItem('vmpire-view', mode);
+    writeStorage('vmpire-view', mode);
   }
 
   function formatResources(vm: VM): string {
@@ -266,27 +283,16 @@
   }
 
   async function copyIP(key: string, ip: string) {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(ip);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = ip;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-      }
-      copiedKey = key;
-      if (copyTimer) clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => {
-        copiedKey = '';
-      }, 1500);
-    } catch {
+    const ok = await copyToClipboard(ip);
+    if (!ok) {
       error = `Failed to copy ${ip}`;
+      return;
     }
+    copiedKey = key;
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copiedKey = '';
+    }, 1500);
   }
 
   function triggerAction(vm: VM, action: ConfirmAction) {

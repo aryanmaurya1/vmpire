@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { copyToClipboard } from './clipboard';
 
   interface Props {
     namespace: string;
@@ -17,6 +18,7 @@
   let connState = $state<'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'>('idle');
   let statusMessage = $state('');
   let copied = $state(false);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let mounted = false;
   let connectedKey = '';
 
@@ -456,17 +458,14 @@
   }
 
   async function copyTranscript() {
-    try {
-      const text = lines.join('\n');
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-      }
+    const text = lines.join('\n');
+    if (await copyToClipboard(text)) {
       copied = true;
-      setTimeout(() => {
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
         copied = false;
+        copyTimer = null;
       }, 1500);
-    } catch {
-      // Ignore clipboard error.
     }
   }
 
@@ -484,6 +483,10 @@
     connect(true);
     return () => {
       mounted = false;
+      if (copyTimer) {
+        clearTimeout(copyTimer);
+        copyTimer = null;
+      }
       cleanupSocket();
     };
   });

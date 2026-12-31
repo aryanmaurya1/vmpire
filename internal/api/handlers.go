@@ -19,6 +19,20 @@ type Server struct {
 	auth AuthConfig
 }
 
+const defaultCSP = "default-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+
+// SecurityHeaders wraps an http.Handler to attach baseline browser security headers.
+func SecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Content-Security-Policy", defaultCSP)
+		next.ServeHTTP(w, r)
+	})
+}
+
 // NewServer creates a new API server backed by the given Kubernetes client and auth config.
 func NewServer(kubeClient *kube.Client, auth AuthConfig) *Server {
 	return &Server{kube: kubeClient, auth: auth}
@@ -395,6 +409,7 @@ func (s *Server) handleVMAction(w http.ResponseWriter, r *http.Request) {
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
